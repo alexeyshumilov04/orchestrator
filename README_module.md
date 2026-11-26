@@ -274,7 +274,8 @@ data/<поле>/Source/ ─────► core/datasets.py ───┘        
 | 23 | Карты с изолиниями | ✅ стадия 10 `create_screenshot` (изолинии + палитра) + фолбэк `domain/map_render.py`; панель «Карты» в UI |
 | 24 | **Агенты-политики этапов** (`BaseAgent`) | ✅ `agents/base_agent.py` + `structure_policy`/`grid_policy`/`facies_policy`: детерминированные решения по ДАННЫМ — врез (покрытие отбивками), бокс сетки (extent карты), фации SIS (метод/классы/вариограмма); патч параметров через `_variant_gene`, решения в отчёте (`grid_policy`/`facies_policy`) |
 | 25 | **Фации (SIS), стадия 6** | ✅ включена (агент `AG_FACIES` + статическая проверка `facies.policy`, гейт `G-FACIES`); карта `FACIES` — стадия 10 и `checks.map_files` |
-| 26 | Тесты | ✅ `tests/test_v5.py` — **32/32**; `tests/test_agents.py` — **180/180** (офлайн, без сети) |
+| 25a | **Насыщение: кубы SWAT/SO и карты** | ✅ кривая ГИС `SW` (61/61 LAS) → `create_blocked_well_log` (этап 5) → `SWAT` интерполяцией + `SO = 1 − SWAT` калькулятором (этап 8) → карты `SO`/`SWAT` (этап 10); агент `AG_PVT_SCAL` решает по `saturation:`, гейт `G-SAT` проверяет `sat.*` + наличие/непустоту кубов |
+| 26 | Тесты | ✅ `tests/test_v5.py` — **32/32**; `tests/test_agents.py` — **180/180** (офлайн, без сети); `tests/test_saturation_maps.py` — **40/40** |
 
 ---
 
@@ -296,6 +297,13 @@ data/<поле>/Source/ ─────► core/datasets.py ───┘        
    Мешает: шаблон `grid_property_interpolate_by_wells_log_3d` (1005 строк) завязан на
    **чужую зону** `Litho3D` → нужны `use_zone=False, use_region=False` и чистка
    `ZoneRegionParameters`/`InterpolationParametersItem`.
+2a. **Насыщение по высоте (J-функция / saturation-height).** Карты `SO`/`SWAT` строятся по
+   ИЗМЕРЕННОЙ кривой ГИС `SW` (So = 1 − Sw, двухфазная модель) и подтверждены данными.
+   Физически более полный путь — `grid_property_swat_by_j_function` («Sw по высоте над
+   контактом») — в пайплайн НЕ включён: нет ни шаблона, ни правила, ни пробы на живой
+   лицензии (правило 8), а SCAL/капиллярометрия в поле отсутствуют (`insufficient`).
+   Для включения нужны: подтверждённая проба сигнатуры, Pc/Sw/σ/θ и плотности флюидов
+   в `saturation.alternatives` + `pvt`.
 3. **Фации (SIS), стадия 6 — включена; проверить на РЕАЛЬНОМ прогоне.** Шаблон
    `grid_property_facies_by_wells_log_3d` очищен от чужих зон (`name="zone_id"` → пустые
    имена, `ZoneRegionParameters.use=False` — правило 7); стадия включена в проектном YAML

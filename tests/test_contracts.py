@@ -121,17 +121,21 @@ def test_gate_map_data() -> None:
 # -- 2. реестр из данных -------------------------------------------------------------
 def test_registry_from_data() -> None:
     from agents.checks import CheckRegistry
-    from agents.checks.base import load_check_catalog
+    from agents.checks.base import code_checks, load_check_catalog
 
     base = CheckRegistry()
-    check("реестр: дефолт — только код (21 проверка)",
-          base.stats()["total"] == 21 and base.stats()["by_source"] == {"builtin": 21},
+    # Число проверок «по коду» не фиксируется константой: оно растёт вместе с
+    # набором (добавление кубов насыщения — Swat/So). Сверяем с фактическим набором.
+    code_n = len(code_checks())
+    check("реестр: дефолт — только код (без каталога и пакета)",
+          base.stats()["total"] == code_n
+          and base.stats()["by_source"] == {"builtin": code_n},
           str(base.stats()))
 
     reg = CheckRegistry.from_data(_cfg())
     stats = reg.stats()
     catalog = load_check_catalog(ROOT)
-    from agents.checks.base import code_checks, result_checks
+    from agents.checks.base import result_checks
     code_n = len(code_checks()) + len(result_checks())
     check("реестр: сборка из данных (код + проверки результата + каталог)",
           stats["total"] == code_n + len(catalog), str(stats))

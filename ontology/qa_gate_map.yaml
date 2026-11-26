@@ -187,6 +187,13 @@ result_checks:
   - cube.poro_nonempty
   - cube.perm_exists
   - cube.perm_nonempty
+  # Насыщение: куб водонасыщенности (из кривой ГИС) и куб нефтенасыщенности
+  # (производное So = 1 − Sw). Оба — результат этапа 8.
+  G-SAT:
+  - cube.swat_exists
+  - cube.swat_nonempty
+  - cube.so_exists
+  - cube.so_nonempty
   G-VOL:
   - cube.metric_exists
   - cube.metric_nonempty

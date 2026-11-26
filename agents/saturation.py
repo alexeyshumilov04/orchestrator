@@ -1,4 +1,4 @@
-"""Агент насыщения (AG_PVT_SCAL): контакты, способ их задания и контроль.
+"""Агент насыщения (AG_PVT_SCAL): контакты, кубы Sw/So, способ их задания и контроль.
 
 Данные читаются по КЛЮЧАМ (правило 1):
 
@@ -6,6 +6,12 @@
   * ``contacts.<контакт>_offset_m``   — смещение контакта ОТ датума (кровли интервала);
   * ``contacts.datum_marker``         — маркер датума (иначе — кровля интервала
     ``structural.interval_top_marker``);
+  * ``saturation.cubes``              — карта «мнемоника LAS → blocked well → куб сетки»
+    (куб ВОДОнасыщенности строится интерполяцией кривой, напр. SW);
+  * ``saturation.so_from_swat``       — правило производного куба НЕФТенасыщенности
+    (источник/цель/форма/статус знания) — имена и форма, а не формула в коде;
+  * ``saturation.expect``             — ожидаемые единицы/диапазон кривой (до куба);
+  * ``thresholds.swat`` / ``thresholds.so`` — допустимые диапазоны насыщенностей;
   * ``thresholds.swl``                — допустимый диапазон водонасыщенности;
   * ``scal.swof`` / ``scal.sgof``     — таблицы насыщенности (для контроля суммы);
   * ``contacts.fwl``                  — свободный уровень (контроль «контакт vs ЗСВ»);
@@ -13,7 +19,8 @@
 
 Правило 6: нет датума — контакт не вычисляется (``unknown``), а НЕ подставляется
 нулём; нет таблиц SCAL — контроль суммы помечается ``unknown`` с причиной;
-нет ЗСВ — проверка «контакт относительно ЗСВ» помечается ``unknown``.
+нет ЗСВ — проверка «контакт относительно ЗСВ» помечается ``unknown``; нет кубов
+насыщения в данных — кубы не выдумываются (``cubes`` пуст, причина в ``reason``).
 
 Отметки модели ОТРИЦАТЕЛЬНЫЕ (модель в альтитудах), поэтому датум считается как
 ``−глубина`` отбивки по скважинам (KB не учитывается — та же конвенция, что в
@@ -70,23 +77,107 @@ class SaturationAgent(BaseAgent):
         scal_model = self._scal_model(project)
         for issue in (scal_model.get("issues") or [])[:3]:
             unknown.append(f"scal:{issue}")
-        enabled = bool(out)
+        # КУБЫ НАСЫЩЕНИЯ (Sw/So) — по аналогии с петрофизикой: решение о том, какие
+        # кубы строятся и откуда берётся нефтенасыщенность, принимается ПО ДАННЫМ.
+        cubes = self._saturation_cubes(project)
+        for gap in (cubes.get("unknown") or []):
+            unknown.append(gap)
+        enabled = bool(out) or bool(cubes.get("cubes"))
         if enabled:
             names = ", ".join(f"{role}={c['z'] if c['z'] is not None else 'unknown'}"
                               for role, c in out.items())
-            reason = (f"насыщение: контакты [{names}]; датум — {datum_note or 'не определён'}; "
+            reason = (f"насыщение: контакты [{names or 'не заданы'}]; "
+                      f"датум — {datum_note or 'не определён'}; "
                       f"контроль: {controls['summary']}")
+            reason += f"; кубы: {cubes.get('reason') or 'не заданы'}"
         else:
             reason = ("насыщение: контакты не заданы (нет contacts.<контакт> и "
-                      "*_offset_m) — стадия отключается (неизвестное != ложь)")
+                      "*_offset_m) и кубы насыщения не описаны (saturation.cubes) — "
+                      "стадия отключается (неизвестное != ложь)")
         reason += (f"; J(Sw)/SCAL: {scal_model.get('status')}"
                    f" (J-подгонка: {scal_model.get('j_fit_status')}, концевые точки: "
                    f"{scal_model.get('end_points') or 'нет'})")
         return {"enabled": enabled, "contacts": out, "mode": self._mode(out),
                 "datum": {"z": datum_z, "note": datum_note, "marker": marker},
                 "controls": controls, "scal_model": scal_model,
+                "cubes": cubes.get("cubes") or [],
+                "so_from_swat": cubes.get("so_from_swat") or {},
+                "variogram": cubes.get("variogram") or {},
+                "expect": cubes.get("expect") or {},
                 "unknown": unknown, "reason": reason,
                 "parameters": {}}
+
+    # -- кубы насыщения: Sw из ГИС, So производным — из ДАННЫХ --------------------
+    def _saturation_cubes(self, project: dict) -> dict:
+        """Решение по кубам насыщения: {cubes, so_from_swat, variogram, unknown}.
+
+        Читает секцию ``saturation:`` проектного YAML. Ни одного доменного значения
+        в коде: мнемоники LAS, имена blocked well/кубов, форма зависимости и статус
+        знания приходят данными (правило 1). Пробелы фиксируются как ``unknown``,
+        а не подменяются «нулевой насыщенностью» (правило 6).
+        """
+        sat = self._section(project, "saturation")
+        cubes = [c for c in (sat.get("cubes") or []) if isinstance(c, dict)]
+        unknown: list[str] = []
+        if not cubes:
+            unknown.append("saturation.cubes — какие кубы насыщения строить, в данных "
+                           "не задано (кубы не выдумываются)")
+        for cube in cubes:
+            if not (cube.get("log") and cube.get("blocked") and cube.get("cube")):
+                unknown.append(f"насыщение: куб без log/blocked/cube: {cube}")
+
+        vg = sat.get("variogram") or {}
+        variogram = {
+            "range_main": self._num(vg.get("range_main"), 0.0),
+            "nugget_effect": self._num(vg.get("nugget_effect"), 0.0),
+            "sill": self._num(vg.get("sill"), 0.0),
+        }
+
+        rule = dict(sat.get("so_from_swat") or {})
+        so_from = {}
+        if rule:
+            target = str(rule.get("target_cube") or "")
+            source = str(rule.get("source_cube") or "")
+            known_cubes = {str(c.get("cube") or "") for c in cubes}
+            # Формула в коде НЕ задаётся: в решении — только роли и форма из данных
+            # (сама формула живёт в шаге этапа, `parameters.formula`).
+            so_from = {"source_cube": source, "target_cube": target,
+                       "form": str(rule.get("form") or ""),
+                       "source_rule": str(rule.get("source_rule") or ""),
+                       "source_ids": [str(x) for x in (rule.get("source_ids") or [])],
+                       "knowledge_status": str(rule.get("knowledge_status") or ""),
+                       "assumptions": [str(x) for x in (rule.get("assumptions") or [])],
+                       "enabled": bool(rule.get("enabled", True))}
+            if not (source and target):
+                unknown.append("saturation.so_from_swat: не заданы source_cube/target_cube")
+            else:
+                # Источник So должен РЕАЛЬНО строиться в этой стадии, иначе куб
+                # окажется пустым и карта соврёт формой, а не данными.
+                if known_cubes and source not in known_cubes:
+                    unknown.append(f"saturation.so_from_swat.source_cube «{source}» не "
+                                   f"входит в saturation.cubes — производное свойство "
+                                   f"считать не из чего")
+        else:
+            unknown.append("saturation.so_from_swat — правило производного куба "
+                           "нефтенасыщенности в данных не задано")
+
+        expect = {str(k): dict(v) for k, v in (sat.get("expect") or {}).items()
+                  if isinstance(v, dict)}
+        for cube in cubes:
+            mnem = str(cube.get("log") or "")
+            if mnem and mnem not in expect:
+                unknown.append(f"saturation.expect.{mnem} — единицы/диапазон кривой "
+                               f"не описаны (проверка до построения куба невозможна)")
+
+        reason = (f"{', '.join(str(c.get('log')) + '→' + str(c.get('blocked')) + '→'
+                               + str(c.get('cube')) for c in cubes)}"
+                  if cubes else "не заданы")
+        if so_from.get("target_cube"):
+            reason += (f"; {so_from['target_cube']} = {so_from.get('form') or '—'} "
+                       f"от {so_from.get('source_cube') or '—'} "
+                       f"({so_from.get('knowledge_status') or 'статус не указан'})")
+        return {"cubes": cubes, "so_from_swat": so_from, "variogram": variogram,
+                "expect": expect, "reason": reason, "unknown": unknown}
 
     # -- J(Sw) и концевые точки по SCAL: вызов domain/saturation_model.py ---------
     def _scal_model(self, project: dict) -> dict:
@@ -166,7 +257,7 @@ class SaturationAgent(BaseAgent):
 
     # -- контроль ----------------------------------------------------------------
     def _controls(self, project: dict, contacts: dict, unknown: list[str]) -> dict:
-        """Контроль насыщения: диапазон Sw, сумма насыщенностей, контакт vs ЗСВ."""
+        """Контроль насыщения: диапазоны Sw/So, сумма насыщенностей, контакт vs ЗСВ."""
         thresholds = self._section(project, "thresholds")
         swl = thresholds.get("swl")
         sw_range = None
@@ -174,6 +265,20 @@ class SaturationAgent(BaseAgent):
             sw_range = [self._num(swl[0], 0.0), self._num(swl[1], 0.0)]
         else:
             unknown.append("thresholds.swl")
+
+        # ДИАПАЗОНЫ КУБОВ НАСЫЩЕНИЯ: водонасыщенность и нефтенасыщенность. Значения
+        # ключей (water/hydrocarbon) — роли СХЕМЫ; имена самих кубов приходят данными.
+        # Пороги — ДАННЫЕ (`thresholds.swat` / `thresholds.so`); нет порога — честный
+        # unknown, а не «прошло» (правило 6). Проверяет их гейт G-SAT по статистике
+        # куба (`sat.swat_range` / `sat.so_range`), а не формула построения.
+        ranges: dict[str, list[float] | None] = {}
+        for key in ("swat", "so"):
+            value = thresholds.get(key)
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                ranges[key] = [self._num(value[0], 0.0), self._num(value[1], 0.0)]
+            else:
+                ranges[key] = None
+                unknown.append(f"thresholds.{key}")
 
         scal = self._section(project, "scal")
         scal_tables = [k for k in ("swof", "sgof") if scal.get(k)]
@@ -193,13 +298,16 @@ class SaturationAgent(BaseAgent):
 
         parts: list[str] = []
         parts.append(f"Sw в {sw_range}" if sw_range else "диапазон Sw не задан")
+        for key in ("swat", "so"):
+            value = ranges.get(key)
+            parts.append(f"{key} в {value}" if value else f"диапазон {key} не задан")
         parts.append(f"таблицы SCAL: {', '.join(scal_tables)}" if scal_tables
                      else "таблицы SCAL не заданы")
         parts.append(f"допуск суммы насыщенностей {tol:g}" if tol is not None
                      else "допуск суммы насыщенностей не задан")
         parts.append("ЗСВ задан — контакт сверяется с ним" if fwl not in (None, "")
                      else "ЗСВ не задан — сверка контакта с ЗСВ не выполняется")
-        return {"sw_range": sw_range, "scal_tables": scal_tables,
+        return {"sw_range": sw_range, "ranges": ranges, "scal_tables": scal_tables,
                 "sum_tolerance": tol, "fwl": fwl if fwl not in (None, "") else None,
                 "summary": "; ".join(parts)}
 

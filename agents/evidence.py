@@ -100,12 +100,18 @@ def build_static(project: dict, run_dir: Path, *, staging: dict | None = None,
 def check_context(project: dict, cfg=None) -> dict:
     """Контекст проверок: пороги из проекта и секции `checks:` конфигурации."""
     markers = project.get("markers") or {}
+    thresholds = project.get("thresholds") or {}
     ctx: dict = {
         "marker_order": list(markers.get("order") or []),
         "reservoir_top": markers.get("reservoir_top") or "",
-        "poro_range": (project.get("thresholds") or {}).get("poro"),
-        "perm_range": (project.get("thresholds") or {}).get("perm"),
+        "poro_range": thresholds.get("poro"),
+        "perm_range": thresholds.get("perm"),
+        # Пороги физичности кубов НАСЫЩЕНИЯ — из ДАННЫХ проекта (thresholds.*).
+        # Нет ключа → None, и проверка диапазона не применяется (правило 6).
+        "swat_range": thresholds.get("swat"),
+        "so_range": thresholds.get("so"),
     }
+    ctx["sat_ranges"] = {"swat": ctx.get("swat_range"), "so": ctx.get("so_range")}
     if cfg is not None:
         for key in ("map_blank_max", "map_extent_tol_m", "well_tie_median_m",
                     "well_tie_rmse_m", "grid_max_aspect_ratio", "grid_max_xy_ratio",

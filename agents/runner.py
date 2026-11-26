@@ -33,6 +33,7 @@ from agents.grid_policy import decide_grid
 from agents.knowledge import ExperienceRecord, KnowledgeBase
 from agents.petrophysics_policy import decide_petrophysics
 from agents.registry import AgentRegistry
+from agents.saturation import decide_saturation
 from agents.structure_policy import decide_erosion
 from core.pipeline import DONE, ERROR, PENDING_TEMPLATE, RUNNING, Pipeline
 from domain.tnav_probes import property_mean_code
@@ -149,15 +150,21 @@ class StageRunner:
         grid_dec = _policy(decide_grid, graph, static_ev, "агент сетки")
         facies_dec = _policy(decide_facies, graph, static_ev, "агент фаций")
         petro_dec = _policy(decide_petrophysics, graph, static_ev, "агент петрофизики")
+        # АГЕНТ НАСЫЩЕНИЯ: контакты, кубы Sw/So и правило производного свойства.
+        # Свидетельство нужно гейту G-SAT (проверки `sat.*`) — без него политика
+        # кубов не проверяется и гейт честно остаётся `pending_execution`.
+        sat_dec = _policy(decide_saturation, graph, static_ev, "агент насыщения")
         static_ev["grid_policy"] = grid_dec
         static_ev["facies_policy"] = facies_dec
         static_ev["petro_policy"] = petro_dec
+        static_ev["sat_policy"] = sat_dec
         decisions_by_gate: dict[str, dict] = {"G-STRUCT": erosion, "G-GRID": grid_dec,
                                               "G-FACIES": facies_dec,
-                                              "G-PETRO": petro_dec}
+                                              "G-PETRO": petro_dec, "G-SAT": sat_dec}
         policy_patches = {"G-GRID": grid_dec.get("parameters") or {},
                           "G-FACIES": facies_dec.get("parameters") or {},
-                          "G-PETRO": petro_dec.get("parameters") or {}}
+                          "G-PETRO": petro_dec.get("parameters") or {},
+                          "G-SAT": sat_dec.get("parameters") or {}}
         for gate_id, dec in decisions_by_gate.items():
             cov = dec.get("coverage_report") or {}
             log(f"{gate_id}: режим {dec.get('mode', '—')} "

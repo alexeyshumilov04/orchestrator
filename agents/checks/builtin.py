@@ -73,6 +73,11 @@ _ROLES: dict[str, dict] = {
              "title": "Куб свойства-пористости", "key": "checks.properties.poro.cube"},
     "perm": {"exists": "cube.perm_exists", "nonempty": "cube.perm_nonempty",
              "title": "Куб свойства-проницаемости", "key": "checks.properties.perm.cube"},
+    # Насыщение: водонасыщенность (из кривой ГИС) и нефтенасыщенность (производное).
+    "swat": {"exists": "cube.swat_exists", "nonempty": "cube.swat_nonempty",
+             "title": "Куб водонасыщенности", "key": "checks.properties.swat.cube"},
+    "so": {"exists": "cube.so_exists", "nonempty": "cube.so_nonempty",
+           "title": "Куб нефтенасыщенности", "key": "checks.properties.so.cube"},
     "metric": {"exists": "cube.metric_exists", "nonempty": "cube.metric_nonempty",
                "title": "Свойство-метрика проекта", "key": "ensemble.metric"},
 }
@@ -83,6 +88,13 @@ def _role_meta(role: str) -> dict:
                              "nonempty": f"cube.{role}_nonempty",
                              "title": f"Свойство роли {role}",
                              "key": f"checks.properties.{role}.cube"})
+
+
+# Роли кубов НАСЫЩЕНИЯ: id проверки диапазона + название (имена объектов — данные).
+_ROLE_META_SAT: dict[str, dict] = {
+    "swat": {"check": "sat.swat_range", "title": "Куб водонасыщенности"},
+    "so": {"check": "sat.so_range", "title": "Куб нефтенасыщенности"},
+}
 
 
 # -- проверки РЕЗУЛЬТАТА: объект существует и непуст (F-19) -------------------------
@@ -573,6 +585,83 @@ def check_perm_range(ev: dict, ctx: dict) -> Finding | None:
                evidence={"value": float(val), "range": [lo, hi]})
 
 
+def check_sat_cube_range(ev: dict, ctx: dict, role: str = "so") -> Finding | None:
+    """Среднее куба насыщения в физическом диапазоне роли (``thresholds.<роль>``).
+
+    Свидетельство — среднее по кубу (``property_stats`` → ``ev['<роль>_mean']`` либо
+    ключ ``mean_key`` из ``checks.properties.<роль>``). Нет свидетельства или нет
+    порога в данных → не применимо («неизвестное != ложь», правило 6): насыщенность
+    без данных не объявляется ни «физичной», ни «нефизичной».
+    """
+    meta = _ROLE_META_SAT.get(role) or {"title": f"Куб {role}", "check": f"sat.{role}_range"}
+    cube = _data_cube(ctx, role) or _data_name(ctx, role, "свойство")
+    props = ctx.get("properties")
+    node = props.get(role) if isinstance(props, dict) else None
+    mean_key = str((node or {}).get("mean_key") or "") if isinstance(node, dict) else ""
+    mean_key = mean_key or f"{role}_mean"
+    val = ev.get(mean_key)
+    rng = (ctx.get("sat_ranges") or {}).get(role) if isinstance(ctx.get("sat_ranges"), dict) \
+        else None
+    if rng is None:
+        rng = ctx.get(f"{role}_range")
+    if val is None or not isinstance(rng, (list, tuple)) or len(rng) != 2:
+        return None
+    lo, hi = float(rng[0]), float(rng[1])
+    inside = lo <= float(val) <= hi
+    return _mk(meta["check"], "major", inside, f"Диапазон свойства: {cube}",
+               message=(f"{cube} mean = {float(val):.4g} "
+                        + (f"в [{lo}, {hi}]" if inside else
+                           f"вне [{lo}, {hi}] — проверьте единицы кривой и масштаб")),
+               remediation=("проверьте единицы/масштаб кривой насыщения (expect) и "
+                            "способ получения производного свойства"),
+               evidence={"role": role, "cube": cube, "value": float(val),
+                         "range": [lo, hi], "mean_key": mean_key})
+
+
+def check_so_range(ev: dict, ctx: dict) -> Finding | None:
+    """Среднее куба нефтенасыщенности в ``thresholds.so`` (порог — данные)."""
+    return check_sat_cube_range(ev, ctx, "so")
+
+
+def check_swat_range(ev: dict, ctx: dict) -> Finding | None:
+    """Среднее куба водонасыщенности в ``thresholds.swat`` (порог — данные)."""
+    return check_sat_cube_range(ev, ctx, "swat")
+
+
+def check_sat_cubes_policy(ev: dict, ctx: dict) -> Finding | None:
+    """Политика насыщения: кубы Sw/So описаны, правило So → источник существует.
+
+    Значения — данные решения агента насыщения (``ev['sat_policy']``), которое
+    читает секцию ``saturation:`` проектного YAML. Нет данных → не применимо.
+    """
+    pol = ev.get("sat_policy")
+    if not isinstance(pol, dict):
+        return None
+    cubes = [c for c in (pol.get("cubes") or []) if isinstance(c, dict)]
+    so_from = dict(pol.get("so_from_swat") or {})
+    if not cubes and not so_from:
+        return None                       # стадия насыщения не описывает кубы
+    bad: list[str] = []
+    if not cubes:
+        bad.append("не заданы кубы насыщения (saturation.cubes)")
+    known = {str(c.get("cube") or "") for c in cubes}
+    for c in cubes:
+        if not (c.get("log") and c.get("blocked") and c.get("cube")):
+            bad.append(f"куб без log/blocked/cube: {c}")
+    source = str(so_from.get("source_cube") or "")
+    target = str(so_from.get("target_cube") or "")
+    if so_from and not (source and target):
+        bad.append("so_from_swat: не заданы source_cube/target_cube")
+    elif so_from and known and source not in known:
+        bad.append(f"источник «{source}» не входит в saturation.cubes")
+    names = ", ".join(f"{c.get('log')}→{c.get('cube')}" for c in cubes)
+    return _mk("sat.cubes", "major", not bad, "Политика насыщения (кубы Sw/So)",
+               message="; ".join(bad) or
+                       (f"кубы [{names}]" + (f"; {target} = f({source})" if target else "")),
+               remediation="проверьте saturation.cubes/so_from_swat в проектном YAML",
+               evidence={"cubes": cubes, "so_from_swat": so_from})
+
+
 def check_petro_policy(ev: dict, ctx: dict) -> Finding | None:
     """Политика петрофизики: кубы PORO/PERM заданы и метод из разрешённого набора.
 
@@ -760,6 +849,17 @@ BUILTIN_CHECKS: list[CheckSpec] = [
     CheckSpec("petro.cubes", "G-PETRO", "major",
               "Политика петрофизики (кубы свойств)", check_petro_policy,
               "проверьте petrophysics.cubes/method в проектном YAML"),
+    # -- G-SAT: насыщение (Sw из кривой ГИС, So — производное свойство) --------------
+    CheckSpec("sat.cubes", "G-SAT", "major",
+              "Политика насыщения (кубы Sw/So)", check_sat_cubes_policy,
+              "проверьте saturation.cubes/so_from_swat в проектном YAML"),
+    CheckSpec("sat.so_range", "G-SAT", "major",
+              "Диапазон свойства (checks.properties.so)", check_so_range,
+              "проверьте единицы кривой Sw и формулу производного So", runtime=True),
+    CheckSpec("sat.swat_range", "G-SAT", "major",
+              "Диапазон свойства (checks.properties.swat)", check_swat_range,
+              "проверьте единицы/масштаб кривой насыщения (saturation.expect)",
+              runtime=True),
     CheckSpec("vol.stoiip", "G-VOL", "critical",
               "Запасы (метрика проекта: ensemble.metric)", check_stoiip,
               "проверьте волюметрию", runtime=True),
@@ -803,6 +903,26 @@ RESULT_CHECKS: list[CheckSpec] = [
     CheckSpec("cube.perm_nonempty", "G-PETRO", "major",
               "Куб проницаемости: непустота", _role_check(check_cube_nonempty, "perm"),
               "проверьте распространение проницаемости", runtime=True),
+    # Насыщение: куб водонасыщенности (из кривой ГИС) и куб нефтенасыщенности
+    # (производное свойство So = 1 − Sw). Оба — РЕЗУЛЬТАТ этапа 8, поэтому наличие и
+    # непустота проверяются здесь, а не только диапазоном среднего.
+    CheckSpec("cube.swat_exists", "G-SAT", "critical",
+              "Куб водонасыщенности: наличие в сетке (checks.properties.swat)",
+              _role_check(check_cube_exists, "swat"),
+              "проверьте стадию интерполяции кривой насыщения", runtime=True),
+    CheckSpec("cube.swat_nonempty", "G-SAT", "major",
+              "Куб водонасыщенности: непустота",
+              _role_check(check_cube_nonempty, "swat"),
+              "проверьте распространение водонасыщенности", runtime=True),
+    CheckSpec("cube.so_exists", "G-SAT", "critical",
+              "Куб нефтенасыщенности: наличие в сетке (checks.properties.so)",
+              _role_check(check_cube_exists, "so"),
+              "проверьте шаг вычисления производного свойства So", runtime=True),
+    CheckSpec("cube.so_nonempty", "G-SAT", "major",
+              "Куб нефтенасыщенности: непустота",
+              _role_check(check_cube_nonempty, "so"),
+              "проверьте формулу производного свойства (исходный куб должен быть непуст)",
+              runtime=True),
     CheckSpec("cube.metric_exists", "G-VOL", "critical",
               "Свойство-метрика проекта: наличие в сетке", check_metric_exists,
               "проверьте стадию волюметрии", runtime=True),

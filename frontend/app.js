@@ -237,7 +237,9 @@ const MAPSET_FETCHED = new Set();
 let mapsetCache = null;        // {runId, kinds, versions}
 let currentVersion = "base";   // активная вкладка версии
 
-const KIND_RU = { structural: "Структурные карты", facies: "Карты фаций", other: "Прочие карты" };
+const KIND_RU = { structural: "Структурные карты", facies: "Карты фаций",
+                  petrophysics: "Карты петрофизики", saturation: "Карты насыщения",
+                  other: "Прочие карты" };
 
 function renderMapsetTabs() {
   const vers = (mapsetCache || {}).versions || [];
@@ -269,7 +271,7 @@ function paintMapset() {
   renderMapsetTabs();
   const runId = mapsetCache.runId;
   const v = vers.find(x => x.id === currentVersion);
-  const kinds = ["structural", "facies", "other"];
+  const kinds = ["structural", "facies", "petrophysics", "saturation", "other"];
   $("mapset").innerHTML = kinds.map(k => renderMapsetGroup(runId, v.id, k, v.maps)).join("")
     || `<span class="mono empty">у версии «${esc(v.id)}» нет карт</span>`;
 }

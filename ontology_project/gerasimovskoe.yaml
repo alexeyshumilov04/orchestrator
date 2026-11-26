@@ -67,6 +67,11 @@ thresholds:
   poro: [0.02, 0.35]
   perm: [0.1, 5000.0]
   swl: [0.05, 0.60]
+  # НАСЫЩЕНИЕ (ДАННЫЕ): диапазоны физичности кубов водонасыщенности (Swat) и
+  # нефтенасыщенности (So). Значения — границы долей [0, 1]; проверяются гейтом
+  # G-SAT по статистике куба (property_stats), а не подставляются в формулу.
+  swat: [0.0, 1.0]
+  so: [0.0, 1.0]
 geostat:
   hole_range_m: 3500.0
   nugget: 0.15
@@ -142,6 +147,59 @@ petrophysics:
     note: "KINT признан непроницаемостной кривой (решение заказчика); PERM строится\
  связью k-φ по литературе (Козени-Карман), с обязательным учётом литотипов и\
  обоснованным cut-off; до получения керна коэффициенты не задаются (unknown)"
+# --- НАСЫЩЕНИЕ: КУБЫ ВОДО- И НЕФТЕНАСЫЩЕННОСТИ ИЗ ГИС -------------------------
+# Водонасыщенность приходит КРИВОЙ ГИС `SW` (LAS, раздел ~Curve: «SW. : Water
+# saturation»), поэтому куб Swat строится ТЕМ ЖЕ подтверждённым путём, что PORO/PERM:
+# `create_blocked_well_log` (этап 5) → `grid_property_interpolate_by_wells_log_3d`
+# (этап 8) → `map_2d_create_by_grid_property` + `map_2d_export_ascii_format` (этап 10).
+#
+# НЕФТЕНАСЫЩЕННОСТЬ So = 1 − Swat — ПРОИЗВОДНОЕ свойство, считается штатным
+# `grid_property_calculator` (подтверждён пробой в F-18 на формуле `HCPV/1.2`).
+# Допустимые в наборе формы формул: арифметика (`+ − * /`), функции и `if(cmp,…,…)`
+# с операторами `== `/`!=`. Операторы порядка (`>`, `<`) в подтверждённых пробах
+# НЕ встречались, поэтому формула их НЕ использует (правило 8: новых конструкций
+# не выдумываем), а отсечение значений вне [0, 1] выполняет QA/QC-проверка
+# `sat.so_range` по статистике куба (пороги — `thresholds.so`).
+saturation:
+  method: "kriging"                  # метод интерполяции кривой Swat на сетку
+  variogram: {range_main: 3500.0, nugget_effect: 0.15, sill: 1.0}
+  cubes:                             # мнемоника LAS → blocked well → куб сетки
+    - {log: "SW", blocked: "Swat", cube: "SWAT"}   # водонасыщенность (доли)
+  # БЛАНКИ: те же null-маркеры, что у петрофизики (−999.25 и родственные);
+  # отсекаются ДО апскейлинга, иначе они усредняются в куб как «значение».
+  null_values: [-999.2, -999.25, -999.0]
+  # ОЖИДАЕМЫЕ ЕДИНИЦЫ И ДИАПАЗОН КРИВОЙ (по фактическим LAS поля: SW — доли,
+  # медиана 1.00, p90 1.00, песчаник LIT=1 — медиана 0.46; SW>1 — 0.07% точек).
+  # Проверка наличия этой записи — в агенте насыщения (нет записи → `unknown`);
+  # ЧИСЛОВОЕ сравнение min/медианы/max кривых выполняет координатор
+  # (`_petro_measured_check`) и читает для этого секцию `petrophysics:` — чтобы
+  # включить SW в числовую проверку, её кубы описываются и там же (следующий срез).
+  expect:
+    SW: {units: "fraction", min: 0.0, max: 1.5}
+  # ПРОИЗВОДНЫЙ КУБ НЕФТЕНАСЫЩЕННОСТИ. Формула и роли объектов — ДАННЫЕ шага
+  # этапа 8 (шаблон `grid_property_calculator`), здесь фиксируется только НАМЕРЕНИЕ
+  # и источник правила, чтобы агент/гейт могли объяснить происхождение So.
+  so_from_swat:
+    enabled: true
+    source_cube: "SWAT"              # из какой куб считается So
+    target_cube: "SO"                # какой куб заполняется
+    form: "one_minus_sw"             # So = 1 − Sw (определение нефтенасыщенности)
+    source_rule: "RULE_SAT_SO_FROM_SW"
+    source_ids: ["LIT-0625#p15"]     # Акиньшин/Кантимиров, ГИС: Sw + So = 1 (двухфазная модель)
+    knowledge_status: "DEFINITION"   # это ОПРЕДЕЛЕНИЕ, а не подгонка: подтверждения керном не требует
+    assumptions:
+      - "двухфазная модель (вода + нефть): свободного газа в пласте нет"
+      - "Swat — измеренная кривая ГИС, а не результат J-функции/капиллярной модели"
+      - "значения So вне [0, 1] отсекаются проверкой sat.so_range, а не формулой"
+  # ЧЕГО НЕТ (правило 8 — не подменяем «неизвестное» выдумкой): физически более
+  # корректный путь «Sw по высоте над контактом» требует подтверждённой сигнатуры
+  # `grid_property_swat_by_j_function` (в наборе нет ни шаблона, ни правила, ни
+  # пробы), поэтому в пайплайн он НЕ включён — см. docs/16_НАСЫЩЕНИЕ_J-функция.md.
+  alternatives:
+    - id: "swat_by_j_function"
+      function: "grid_property_swat_by_j_function"
+      status: "unconfirmed"
+      reason: "нет шаблона/правила и пробы на живой лицензии; сигнатура неизвестна"
 deck:
   nz: 3
   dz: 10.0
@@ -479,6 +537,16 @@ pipeline:
         objects:
           BlockedWells: {obj_name: "Perm", obj_type: "BlockedWells"}
           input_log: {obj_name: "KINT", obj_type: "WellLog"}
+      - function: create_blocked_well_log
+        # SW (водонасыщенность) — НЕПРЕРЫВНЫЙ лог (доли): та же форма, что PHIE/KINT.
+        # Мнемоника — ДАННЫЕ LAS (RIGIS/*.las: «SW. : Water saturation», есть во всех
+        # 61 файле), имя blocked well и куба — `saturation.cubes` выше.
+        # Эталон — уже подтверждённые шаги PORO/PERM (этап 7 строится этим же путём).
+        parameters: {averaging_method: "midpoint",
+                     use_override_discreteness: True, override_discreteness: "continuous"}
+        objects:
+          BlockedWells: {obj_name: "Swat", obj_type: "BlockedWells"}
+          input_log: {obj_name: "SW", obj_type: "WellLog"}
   # --- 6. ФАЦИИ: ДИСКРЕТНЫЙ КУБ FACIES + ПАЛИТРА -------------------------------
   # МЕТОД фаций → ФУНКЦИЯ тНава выбирается ПО ДАННЫМ: карта «метод → функция» —
   # `ontology/facies_methods.yaml` (метод — `geostat.facies_method` выше).
@@ -594,6 +662,33 @@ pipeline:
         replace:
           'name="zone_id"': 'name=""'
           '"z_value" : 1696': '"z_value" : -2543.4'
+      # --- 8.2 КУБ ВОДОНАСЫЩЕННОСТИ (SWAT) из кривой ГИС SW ---------------------
+      # ТОЧНАЯ КОПИЯ проверенной формы кубов PORO/PERM (этап 7): та же функция, те же
+      # замены зон (use_zone=False, zone=None): зонная форма куб НЕ создаёт.
+      # Метод/вариограмма/кубы/пороги — политика `saturation:` (агент AG_PVT_SCAL).
+      - function: grid_property_interpolate_by_wells_log_3d
+        objects:
+          mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
+          blocked_wells: {obj_name: "Swat", obj_type: "BlockedWells"}
+          result_grid_property: {obj_name: "SWAT", obj_type: "Grid3dProperty"}
+        replace:
+          'use_zone=True': 'use_zone=False'
+          'zone=1,': 'zone=None,'
+          'zone=4,': 'zone=None,'
+          'current_facies=None,': 'current_facies=0,'
+      # --- 8.3 КУБ НЕФТЕНАСЫЩЕННОСТИ (SO) = 1 − SWAT ---------------------------
+      # Производное свойство: SO = 1 − Sw (двухфазная модель вода+нефть). Форма
+      # вызова — ДОСЛОВНО как у подтверждённого шага волюметрии/метрики (F-18):
+      # `grid_property_calculator` + `user_cut_for_filter` пустым объектом
+      # (иначе в рендер попало бы чужое имя `CS_trend` из шаблона — правило 7).
+      # Операторы порядка в формуле НЕ используются (в подтверждённых формулах их
+      # нет); диапазон физичности контролирует QA/QC-проверка `sat.so_range`.
+      - function: grid_property_calculator
+        parameters: {formula: "1-SWAT"}
+        objects:
+          mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
+          result_grid_property: {obj_name: "SO", obj_type: "Grid3dProperty"}
+          user_cut_for_filter: {obj_name: "", obj_type: "Grid3dProperty"}
   - stage: "9. Волюметрия (запасы)"
     steps:
       - function: grid_property_create_volumetric_properties
@@ -755,6 +850,38 @@ pipeline:
         parameters: {file_name: "Maps/FACIES.txt", default_value: 9999900}
         objects:
           map_2d: {obj_name: "FACIES", obj_type: "Map2d"}
+      # КАРТА НЕФТЕНАСЫЩЕННОСТИ (SO): куб SO создаёт этап 8 (производное свойство
+      # `1−SWAT`). Шаг — ТОЧНАЯ КОПИЯ образца PORO (без новых аргументов): создание
+      # карты по кубу свойства сетки + выгрузка ASCII, по ней локальный рендер даёт
+      # PNG maps/SO.png (console-safe путь, E9).
+      - function: map_2d_create_by_grid_property
+        objects:
+          grid: {obj_name: "main_grid", obj_type: "Grid3d"}
+          cube: {obj_name: "SO", obj_type: "Grid3dProperty"}
+          map_2d: {obj_name: "SO", obj_type: "Map2d"}
+        replace:
+          'obj_name="zone_id"': 'obj_name=""'
+          'obj_name="Geomechanical Boundary"': 'obj_name=""'
+          'obj_name="boundary"': 'obj_name="Boundary"'
+      - function: map_2d_export_ascii_format
+        parameters: {file_name: "Maps/SO.txt", default_value: 9999900}
+        objects:
+          map_2d: {obj_name: "SO", obj_type: "Map2d"}
+      # КАРТА ВОДОНАСЫЩЕННОСТИ (SWAT): куб SWAT создаёт этап 8 (интерполяция кривой
+      # SW). Та же форма, что у SO; карта полезна как контроль «Sw + So = 1».
+      - function: map_2d_create_by_grid_property
+        objects:
+          grid: {obj_name: "main_grid", obj_type: "Grid3d"}
+          cube: {obj_name: "SWAT", obj_type: "Grid3dProperty"}
+          map_2d: {obj_name: "SWAT", obj_type: "Map2d"}
+        replace:
+          'obj_name="zone_id"': 'obj_name=""'
+          'obj_name="Geomechanical Boundary"': 'obj_name=""'
+          'obj_name="boundary"': 'obj_name="Boundary"'
+      - function: map_2d_export_ascii_format
+        parameters: {file_name: "Maps/SWAT.txt", default_value: 9999900}
+        objects:
+          map_2d: {obj_name: "SWAT", obj_type: "Map2d"}
 
 # === ВАРИАЦИИ ПОСТРОЕНИЯ (ансамбль реализаций) ===============================
 # Каждая ветка = набор ПАРАМЕТРОВ ФУНКЦИЙ тНава: {function: {param_code: value}}.

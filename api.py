@@ -270,7 +270,7 @@ def _collect_maps(run_dir: str | None) -> list[dict]:
 
 
 def _map_kind(name: str, kinds: dict) -> str:
-    """Вид карты по данным `checks.map_kinds` (structural/facies); прочее — other."""
+    """Вид карты по данным `checks.map_kinds` (structural/facies/saturation…); прочее — other."""
     for kind, names in (kinds or {}).items():
         if name in (names or []):
             return str(kind)
@@ -299,7 +299,8 @@ def _version_maps_dir(run_dir: str | None, result: dict, version: str) -> Path |
 def _collect_version_maps(run_dir: str | None, result: dict | None) -> dict:
     """Карты по ВЕРСИЯМ модели (base + ветки S001…) с разбивкой по видам.
 
-    Виды — данные `checks.map_kinds` (``structural``/``facies``); прочие PNG — ``other``.
+    Виды — данные `checks.map_kinds` (``structural``/``facies``/``saturation``…);
+    прочие PNG — ``other``.
     Версии без карт не включаются. Список версий повторяет структуру ансамбля.
     """
     kinds = dict(_CFG.get("checks.map_kinds") or {})

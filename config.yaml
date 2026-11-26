@@ -116,7 +116,7 @@ gates:
   - {id: G-FACIES, agent: AG_FACIES,           stages: [6],       on_exhausted: skip, max_attempts: 3}
   # G-PETRO: evidence: [{kind: property_mean, name: PORO, as: poro_mean}] — включить после верификации compute_statistics(type=...) на 26.1
   - {id: G-PETRO,  agent: AG_PETROPHYSICS,     stages: [7],       on_exhausted: best, max_attempts: 3}
-  - {id: G-SAT,    agent: AG_PVT_SCAL,         stages: [8],       on_exhausted: best, max_attempts: 3}
+  - {id: G-SAT,    agent: AG_PVT_SCAL,         stages: [8],       on_exhausted: best, max_attempts: 3, evidence: [{kind: grid_properties}, {kind: property_stats}]}
   - {id: G-VOL,    agent: AG_GRID_VOLUMETRICS, stages: [9],       on_exhausted: best, max_attempts: 3, evidence: [{kind: stoiip}]}
   # G-MAPS: стадия 10 «Экспорт карт» — картинки с изолиниями для интерфейса
   - {id: G-MAPS,   agent: AG_GRID_VOLUMETRICS, stages: [10],      on_exhausted: best, max_attempts: 1, evidence: [{kind: maps}]}
@@ -139,6 +139,8 @@ checks:
     - PORO
     - STOIIP
     - FACIES
+    - SO                       # нефтенасыщенность (куб SO = 1 − SWAT, этап 8)
+    - SWAT                     # водонасыщенность (куб SWAT из кривой ГИС SW)
     # P0.5: карты, для которых источник ЕСТЬ в данных поля (рисует фолбэк).
     - U1_top_std               # сглаженная кровля (структурный тренд)
     - U1_top_nt                # кровля без сшивки (QC сходимости)
@@ -154,6 +156,21 @@ checks:
     PORO: ""
     STOIIP: ""
     FACIES: ""
+    SO: ""
+    SWAT: ""
+  # РЕЕСТР СВОЙСТВ МОДЕЛИ (роль → куб + ключ среднего в свидетельстве). Имена —
+  # ДАННЫЕ: код и проверки берут их отсюда (правило 1). `mean_key` — ключ
+  # свидетельства `property_mean` (пробник среднего, гейты G-PETRO/G-SAT).
+  # Роли совпадают с именами секций `thresholds:` проектного графа, поэтому
+  # диапазон физичности подтягивается автоматически (agents/petrophysics.py).
+  properties:
+    poro:  {cube: "PORO",  mean_key: "poro_mean"}
+    perm:  {cube: "PERM",  mean_key: "perm_mean"}
+    facies: {cube: "FACIES"}
+    # НАСЫЩЕНИЕ: куб водонасыщенности (из кривой SW) и производный куб
+    # нефтенасыщенности (So = 1 − Sw). Порогов — `thresholds.swat` / `thresholds.so`.
+    swat:  {cube: "SWAT",  mean_key: "swat_mean"}
+    so:    {cube: "SO",    mean_key: "so_mean"}
   facies_methods: ["sis"]      # разрешённые методы фациального моделирования (политика G-FACIES)
   grid_max_aspect_ratio: 200.0 # макс. max(dx,dy)/dz — ячейка-«блин» (ошибка бокса/слоёв)
   grid_max_xy_ratio: 20.0      # макс. dx/dy — сильно вытянутые ячейки в плане
@@ -163,12 +180,15 @@ checks:
   map_kinds:                   # классификация карт для панели «Карты по версиям»
     structural: [U1_top, U1_bot, Tl_thick, U1_top_std, U1_top_nt, Fault_map]
     facies: [FACIES]
+    petrophysics: [PORO, PERM]
+    saturation: [SO, SWAT]     # карты насыщения (этап 8 → этап 10)
   package_blocks:              # привязка гейт → блоки пакета QA/QC (652 проверки)
     G-DATA: ["02", "03"]
     G-STRUCT: ["04"]
     G-GRID: ["04"]
     G-PETRO: ["13"]
     G-FACIES: ["05", "06"]
+    G-SAT: ["09"]              # блок 09 — контроль куба насыщения
 
 # --- Интерфейс: панель «Гейты и байпас» --------------------------------------
 ui:
