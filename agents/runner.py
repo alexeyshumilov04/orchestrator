@@ -62,6 +62,7 @@ class StageRunner:
         self.decisions = decisions      # DecisionBroker в API-прогоне (режим ask)
         self.run_id = str(run_id or "")
         self.advisor = StageAdvisor(self.cfg)   # LLM-пояснения (fail-safe; вердикт не меняет)
+        self._last_maps_report: dict | None = None
 
     # -- публичный вход ----------------------------------------------------------
     def run_staged(self, field: str, run_dir: Path, *, execute: bool = False,
@@ -522,6 +523,9 @@ class StageRunner:
             "facies_policy": facies_dec,
             "petro_policy": petro_dec,
             "qaqc": qaqc_block,
+            # Отчёт контура карт: физичность (скейлер), жёсткая привязка к
+            # скважинам, метрики «до/после» — для прозрачности прогона.
+            "maps": self._last_maps_report or {},
             # Значения модели, снятые с ОТКРЫТОГО проекта до закрытия (F-21):
             # доступны даже при деградировавшей отдельной стадии.
             "model": model_info,
@@ -648,14 +652,24 @@ class StageRunner:
         if not names:
             return
         try:
-            from domain.qc.maps import ensure_maps
+            from domain.qc.maps import ensure_maps_report
         except Exception as exc:                        # noqa: BLE001 — модуль опционален
-            ensure_maps = None
+            ensure_maps_report = None
             if callable(log):
                 log(f"карты: domain.qc.maps недоступен ({exc}) — фолбэк")
-        if ensure_maps is not None:
+        if ensure_maps_report is not None:
             try:
-                done = ensure_maps(run_dir, self.cfg, self.coord.project_graph())
+                report = ensure_maps_report(run_dir, self.cfg,
+                                            self.coord.project_graph())
+                self._last_maps_report = report
+                try:
+                    (Path(run_dir) / "agents").mkdir(parents=True, exist_ok=True)
+                    (Path(run_dir) / "agents" / "maps_report.json").write_text(
+                        json.dumps(report, ensure_ascii=False, indent=2,
+                                   default=str), encoding="utf-8")
+                except OSError:
+                    pass
+                done = report.get("present") or []
             except Exception as exc:                    # noqa: BLE001
                 if callable(log):
                     log(f"карты: ensure_maps не отработал — {exc}")

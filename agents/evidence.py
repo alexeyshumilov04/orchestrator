@@ -112,6 +112,14 @@ def check_context(project: dict, cfg=None) -> dict:
         "so_range": thresholds.get("so"),
     }
     ctx["sat_ranges"] = {"swat": ctx.get("swat_range"), "so": ctx.get("so_range")}
+    # ФИЗИЧЕСКИЕ границы величин (`physicality.ranges`) — отдельно от порогов
+    # скрининга `thresholds`: проверки берут их из данных, а не из кода.
+    physical = project.get("physicality")
+    if isinstance(physical, dict):
+        ranges = physical.get("ranges") if isinstance(physical.get("ranges"), dict) \
+            else physical
+        ctx["physicality"] = {str(k): v for k, v in ranges.items()
+                              if str(k).lower() not in ("method", "enabled", "note")}
     if cfg is not None:
         for key in ("map_blank_max", "map_extent_tol_m", "well_tie_median_m",
                     "well_tie_rmse_m", "grid_max_aspect_ratio", "grid_max_xy_ratio",

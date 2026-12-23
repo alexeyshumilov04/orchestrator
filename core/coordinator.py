@@ -27,7 +27,8 @@ from domain.metacritic import MetaCritic
 from domain.tnav_client import TnavClient, TnavRunResult
 from domain.qaqc_adapter import evaluate as qaqc_evaluate
 from domain.trajectories import prepare_boundary, prepare_trajectories, read_wellheads
-from domain.welltops import normalize_marker_wells, read_welltops
+from domain.welltops import (dedupe_marker_wells, normalize_marker_wells,
+                             read_welltops)
 from domain.workflow_renderer import WorkflowBuilder
 
 
@@ -1227,7 +1228,10 @@ class Coordinator:
             for p in roots:
                 if p.is_dir():
                     # приоритет — файлы каротажа (.las), затем любые поддерживаемые
-                    las = [q for q in sorted(p.rglob("*")) if q.is_file() and q.suffix.lower() == ".las"]
+                    # AppleDouble-файлы (._*.las) — не каротаж, исключаем.
+                    las = [q for q in sorted(p.rglob("*"))
+                           if q.is_file() and q.suffix.lower() == ".las"
+                           and not q.name.startswith("._")]
                     if las:
                         candidates = las
                         break
@@ -1245,26 +1249,32 @@ class Coordinator:
             for path in candidates:
                 if path.suffix.lower() not in (".las", ".txt", ".csv"):
                     continue
-                section = ""
-                names: list = []
-                rows: list = []
-                try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for line in text.splitlines():
-                    s = line.strip()
-                    if s.startswith("~"):
-                        section = s[:2].upper()
+                if path.suffix.lower() == ".las":
+                    # ШТАТНЫЙ разбор LAS (комментарии/мнемоники до разделителя/секции):
+                    # прежний наивный разбор принимал строку комментария за кривую.
+                    from domain.geostat import read_las
+                    las = read_las(path)
+                    names = [str(m) for m in (las.get("mnems") or [])]
+                    rows = [list(r) for r in (las.get("data") or [])]
+                else:
+                    section = ""
+                    names = []
+                    rows = []
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
                         continue
-                    if section == "~C" and ":" in s:
-                        # МНЕМОНИКА — ДО двоеточия; после двоеточия идёт ОПИСАНИЕ
-                        # (`<мнемоника>. : описание кривой`). Проверено на LAS поля.
-                        head = s.split(":", 1)[0].strip()
-                        names.append(head.strip(".").upper())
-                    elif section == "~A" and s and not s.startswith("#"):
-                        rows.append(s.replace(",", " ").split())
-                idx = {n: i for i, n in enumerate(names)}
+                    for line in text.splitlines():
+                        s = line.strip()
+                        if s.startswith("~"):
+                            section = s[:2].upper()
+                            continue
+                        if section == "~C" and ":" in s:
+                            head = s.split(":", 1)[0].strip()
+                            names.append(head.strip(".").upper())
+                        elif section == "~A" and s and not s.startswith("#"):
+                            rows.append(s.replace(",", " ").split())
+                idx = {str(n).upper(): i for i, n in enumerate(names)}
                 for mnem, bucket in values.items():
                     i = idx.get(str(mnem).upper())
                     if i is None:
@@ -1273,7 +1283,7 @@ class Coordinator:
                         if i < len(row):
                             try:
                                 bucket.append(float(row[i]))
-                            except ValueError:
+                            except (TypeError, ValueError):
                                 continue
             out: dict = {}
             verdict = "passed"
@@ -1842,6 +1852,10 @@ class Coordinator:
             wells_dir = run_dir / "Wells"
             names = {p.stem for p in wells_dir.glob("*.txt")} if wells_dir.is_dir() else set()
             info["markers"] = normalize_marker_wells(run_dir / str(welltop), names)
+            # Пара `*_top`/`*_base` в файле поля: импорт tNavigator усредняет глубины,
+            # и горизонт не садится на отбивку. Оставляем строку кровли (метки — из
+            # онтологии); пишем только в каталог прогона, источник не меняется.
+            info["markers_dedupe"] = dedupe_marker_wells(run_dir / str(welltop))
         return info
 
     def run(self, field: str | None = None, *, run_dir: Path | None = None,
@@ -2122,6 +2136,9 @@ class Coordinator:
                             or {"verdict": "unverified",
                                 "reason": "контур стадий не запускался"},
             "marker_table": marker_table,
+            # Отчёт контура карт (физичность/скейлер + привязка к скважинам):
+            # переносится из staged-контура, если он выполнялся.
+            "maps": (staged or {}).get("maps") or {},
             # свидетельство для проверки data.trajectories (G-DATA)
             "trajectories": trajectories,
             # Контроли данных: inputs_recognized / no_placeholders / markers_resolved /

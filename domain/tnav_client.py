@@ -302,6 +302,7 @@ class TnavClient:
             self._emit(f"тНав: ошибка подключения — {exc}")
             raise TnavError(f"не удалось подключиться к тНав: {exc}") from exc
         self._emit("тНав: соединение установлено")
+        self._check_license_alive()
 
         target = Path(project_path) if project_path else self.cfg.path(
             "project.snp_path", "runs/geology.snp")
@@ -315,12 +316,53 @@ class TnavClient:
             else:
                 raise TnavError(f"проект не найден: {target}")
         except TnavError:
+            self.close()
             raise
         except Exception as exc:              # noqa: BLE001
             self._emit(f"тНав: ошибка проекта — {exc}")
+            self.close()
             raise TnavError(f"не удалось создать/открыть проект тНав: {exc}") from exc
         self._request_license()
         return self
+
+    def _check_license_alive(self) -> None:
+        """Проверить, что API-клиент тНава не умер из-за лицензии.
+
+        `Connection.__init__` в API 26.3 перехватывает отказ лицензии
+        (`ValueError`), печатает «Failed to get license» и ВОЗВРАЩАЕТ объект
+        с уже завершившимся процессом. Без проверки дальше идёт создание
+        проекта, и наружу вылезает вторичная ошибка (например, несовпадение
+        сигнатуры `create_project`), маскирующая настоящую причину.
+        """
+        proc = getattr(self._conn, "process", None)
+        poll = getattr(proc, "poll", None)
+        if not callable(poll):
+            return
+        rc = poll()
+        if rc is None:
+            return
+        detail = self._license_log_tail()
+        msg = "не удалось получить лицензию тНав (API-клиент завершился"
+        msg += f", код {rc})"
+        if detail:
+            msg += f": {detail}"
+        self._emit(f"тНав: {msg}")
+        self.close()
+        raise TnavError(msg)
+
+    @staticmethod
+    def _license_log_tail(limit: int = 1200) -> str:
+        """Хвост `%APPDATA%/tNavigator/license.log` для диагностики."""
+        appdata = os.environ.get("APPDATA") or ""
+        if not appdata:
+            return ""
+        log_path = Path(appdata) / "tNavigator" / "license.log"
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return " | ".join(lines[-6:])[-limit:]
 
     def _gd_type(self):
         """`ProjectType.GD` ("gd" = Geology Designer) — тип проекта КГМ (или None)."""
@@ -338,26 +380,33 @@ class TnavClient:
         return self._conn.open_project(path=str(target))
 
     def _create_project(self, target: Path):
-        """Создать проект тНава (подтверждённая сигнатура API v26.1).
+        """Создать проект тНава (подтверждённая сигнатура API 26.3).
 
         `Connection.create_project(path, project_type, cpu_core_count=None, ...)`.
         Для КГМ используется `ProjectType.GD` ("gd" = Geology Designer).
+
+        Перебор вариантов — ТОЛЬКО при `TypeError` (несовпадение сигнатуры
+        разных версий API). Ошибки самого сервера (`RuntimeError`: лицензия,
+        неверный путь, занятый проект…) пробрасываются как есть: раньше любая
+        ошибка молча переходила к варианту с `file_path`, и настоящая причина
+        подменялась сообщением `unexpected keyword argument 'file_path'`.
         """
         target.parent.mkdir(parents=True, exist_ok=True)
         fn = getattr(self._conn, "create_project", None)
         if fn is None:
             raise TnavError("в API тНава нет create_project")
         gd = self._gd_type()
-        variants: list[dict] = []
+        variants: list[tuple[tuple, dict]] = []
         if gd is not None:
-            variants.append({"path": str(target), "project_type": gd})
-        variants.append({"path": str(target)})
-        variants.append({"file_path": str(target)})
-        last = None
-        for kwargs in variants:
+            variants.append(((str(target), gd), {}))
+            variants.append(((), {"path": str(target), "project_type": gd}))
+        variants.append(((str(target),), {}))
+        variants.append(((), {"path": str(target)}))
+        last: Exception | None = None
+        for args, kwargs in variants:
             try:
-                return fn(**kwargs)
-            except Exception as exc:          # noqa: BLE001 — пробуем следующую сигнатуру
+                return fn(*args, **kwargs)
+            except TypeError as exc:          # несовпадение сигнатуры → пробуем следующую
                 last = exc
                 continue
         raise TnavError(f"не удалось создать проект (create_project): {last}")

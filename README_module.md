@@ -23,7 +23,7 @@ pip install -r requirements.txt
 python -X utf8 main.py preflight                        # тНав + онтология (модель не строится)
 python -X utf8 main.py plan  --field Герасимовское       # план из онтологии (без запуска)
 python -X utf8 main.py run   --field Герасимовское       # рендер + dry-run + QA/QC
-python -X utf8 main.py run   --field Герасимовское --execute   # РЕАЛЬНЫЙ прогон тНава
+python -X utf8 main.py run   --field Герасимовское --execute   # РЕАЛЬНЫЙ прогон тНава python -X utf8 main.py run --execute --ensemble-size 1 
 python -X utf8 main.py serve --host 127.0.0.1 --port 8770      # веб-сервис (SPA)
 python -X utf8 tests/test_v5.py                          # тесты (32 проверки)
 ```

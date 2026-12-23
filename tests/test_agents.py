@@ -1271,6 +1271,89 @@ def test_tnav_connection_options() -> None:
           TnavClient(cfg)._connection_options(tfrozen) is None)
 
 
+def test_tnav_create_project_signatures() -> None:
+    """create_project: ошибки сервера не маскируются перебором сигнатур."""
+    import tempfile
+    from types import SimpleNamespace
+
+    from domain.tnav_client import TnavClient, TnavError
+
+    cfg = load_config()
+    client = TnavClient(cfg)
+    client._api_mod = SimpleNamespace(ProjectType=SimpleNamespace(GD="gd"))
+
+    class AliveProc:
+        def poll(self):
+            return None
+
+    class DeadProc:
+        def poll(self):
+            return 254
+
+    class ServerErrorConn:
+        """Правильная сигнатура, но сервер отвечает RuntimeError."""
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def create_project(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            raise RuntimeError("license error")
+
+    class SigOnlyConn:
+        """API 26.3: только positional (path, project_type)."""
+
+        def __init__(self) -> None:
+            self.seen = None
+
+        def create_project(self, path, project_type):
+            self.seen = (path, project_type)
+            return "project"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "field.snp"
+        conn = ServerErrorConn()
+        client._conn = conn
+        try:
+            client._create_project(target)
+            err = ""
+        except TnavError as exc:
+            err = str(exc)
+        except Exception as exc:              # noqa: BLE001
+            err = f"не TnavError: {exc!r}"
+        check("tnav: ошибка сервера create_project не подменяется на file_path",
+              isinstance(conn.calls[0], tuple)
+              and conn.calls[0][0] == (str(target), "gd")
+              and "license error" in err and "file_path" not in err
+              and len(conn.calls) == 1,
+              f"{err!r} calls={conn.calls}")
+
+        sig = SigOnlyConn()
+        client._conn = sig
+        got = client._create_project(target)
+        check("tnav: create_project positional (path, project_type=GD)",
+              got == "project" and sig.seen == (str(target), "gd"), str(sig.seen))
+
+    # Мёртвый API-клиент (лицензия не получена) → внятная ошибка, а не «соединение установлено».
+    client._conn = SimpleNamespace(process=DeadProc())
+    client._project = None
+    try:
+        client._check_license_alive()
+        alive_err = ""
+    except TnavError as exc:
+        alive_err = str(exc)
+    check("tnav: мёртвый API-клиент → ошибка лицензии",
+          "лицензи" in alive_err and "254" in alive_err, alive_err)
+
+    client._conn = SimpleNamespace(process=AliveProc())
+    try:
+        client._check_license_alive()
+        alive_ok = True
+    except TnavError:
+        alive_ok = False
+    check("tnav: живой API-клиент проходит проверку", alive_ok)
+
+
 def test_api_progress_and_routes() -> None:
     import tempfile
 
@@ -1498,6 +1581,7 @@ def main() -> int:
     test_chat_clarify_no_false_run()
     test_tnav_workflow_timeout()
     test_tnav_connection_options()
+    test_tnav_create_project_signatures()
     failed = [r for r in results if not r[1]]
     print(f"\n=== ИТОГ ===\nвсего: {len(results)} | провалено: {len(failed)}")
     for name, _ok, detail in failed:
