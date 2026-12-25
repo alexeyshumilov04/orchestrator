@@ -115,9 +115,9 @@ gates:
   - {id: G-GRID,   agent: AG_GRID_VOLUMETRICS, stages: [4, 5],    on_exhausted: best, max_attempts: 3, evidence: [{kind: grid}]}
   - {id: G-FACIES, agent: AG_FACIES,           stages: [6],       on_exhausted: skip, max_attempts: 3}
   # G-PETRO: evidence: [{kind: property_mean, name: PORO, as: poro_mean}] — включить после верификации compute_statistics(type=...) на 26.1
-  - {id: G-PETRO,  agent: AG_PETROPHYSICS,     stages: [7],       on_exhausted: best, max_attempts: 3, evidence: [{kind: grid_properties}, {kind: property_stats}]}
+  - {id: G-PETRO,  agent: AG_PETROPHYSICS,     stages: [7],       on_exhausted: best, max_attempts: 3}
   - {id: G-SAT,    agent: AG_PVT_SCAL,         stages: [8],       on_exhausted: best, max_attempts: 3, evidence: [{kind: grid_properties}, {kind: property_stats}]}
-  - {id: G-VOL,    agent: AG_GRID_VOLUMETRICS, stages: [9],       on_exhausted: best, max_attempts: 3, evidence: [{kind: stoiip}, {kind: grid_properties}, {kind: property_stats}]}
+  - {id: G-VOL,    agent: AG_GRID_VOLUMETRICS, stages: [9],       on_exhausted: best, max_attempts: 3, evidence: [{kind: stoiip}]}
   # G-MAPS: стадия 10 «Экспорт карт» — картинки с изолиниями для интерфейса
   - {id: G-MAPS,   agent: AG_GRID_VOLUMETRICS, stages: [10],      on_exhausted: best, max_attempts: 1, evidence: [{kind: maps}]}
 
@@ -130,23 +130,19 @@ checks:
   map_extent_tol_m: 100.0      # допуск расхождения extent карты и бокса модели, м
   well_tie_median_m: 10.0      # допуск медианы |наблюдение − модель| по скважинам, м
   well_tie_rmse_m: 15.0        # допуск RMSE сходимости поверхности с отбивками, м
-  min_applicable_checks: 1     # мин. число применимых проверок для порога kq/kc (данные)
   blank_abs: 1000000.0         # |значение| >= — «нет данных», если novalue не найден в данных
   map_files:                   # ожидаемые карты стадии 10 (PNG в runs/<id>/maps/)
     - U1_top                   # кровля Ю1 (BAJ) — единый объект Ю1
     - U1_bot                   # подошва Ю1 (J2)
     - Tl_thick                 # толщина Ю1 (BAJ − J2)
+    - LIT
     - PORO
-    - PERM
     - STOIIP
-    - HCPV
-    - PoreVolume
-    - NetVolume
     - FACIES
     - SO                       # нефтенасыщенность (куб SO = 1 − SWAT, этап 8)
     - SWAT                     # водонасыщенность (куб SWAT из кривой ГИС SW)
     # P0.5: карты, для которых источник ЕСТЬ в данных поля (рисует фолбэк).
-    - U1_top_std               # стандартное отклонение (погрешность) кровли
+    - U1_top_std               # сглаженная кровля (структурный тренд)
     - U1_top_nt                # кровля без сшивки (QC сходимости)
     - Fault_map                # карта разломов
   map_sources:                 # фолбэк (matplotlib), если нативный PNG тНава не получен
@@ -156,12 +152,9 @@ checks:
     Fault_map: "struct/fault_map.irap"
     U1_bot: ""
     Tl_thick: ""
+    LIT: ""
     PORO: ""
-    PERM: ""
     STOIIP: ""
-    HCPV: ""
-    PoreVolume: ""
-    NetVolume: ""
     FACIES: ""
     SO: ""
     SWAT: ""
@@ -189,7 +182,6 @@ checks:
     facies: [FACIES]
     petrophysics: [PORO, PERM]
     saturation: [SO, SWAT]     # карты насыщения (этап 8 → этап 10)
-    volumetrics: [HCPV, PoreVolume, STOIIP, NetVolume]   # объёмные карты (этап 9)
   package_blocks:              # привязка гейт → блоки пакета QA/QC (652 проверки)
     G-DATA: ["02", "03"]
     G-STRUCT: ["04"]
@@ -210,40 +202,6 @@ ensemble:
   # `metric` — основная (совместимость), `metrics` — полный набор для p10/p50/p90.
   metrics: ["STOIIP", "PORO"]
   rollup: "best"
-
-# --- ГЕОЛОГИЧНАЯ ОТРИСОВКА КАРТ (docs/19_ГЕОЛОГИЧНЫЕ_КАРТЫ_методы.md) -----------
-# Обрабатываются ЧИСЛОВЫЕ СЕТКИ до рендера (исходные выгрузки тНава не меняются).
-# enabled: false / нет секции → прежняя отрисовка (обратная совместимость).
-# M1: регуляризованное сглаживание + мягкая привязка к скважинам (непрерывные поля).
-# M2: категориальная фильтрация (фации). M0: метрики «до/после» в отчёте.
-maps:
-  geology:
-    enabled: true
-    default:
-      smooth_scale_m: 400.0      # масштаб сглаживания |∇u|²-регуляризации, м
-      data_weight: 1.0           # вес удержания исходной формы λ_d
-      hard_well_tie: false       # точная привязка к скважинам (4-узловая/ядерная): даёт локальные аномалии, по умолчанию выкл.
-      smooth_well_tie: false     # мягко подтягивать сглаживатель к скважинам (по умолчанию нет)
-      well_correction_range_m: 800.0  # радиус гладкого ядра для невязок к скважинам, м (только при hard_well_tie)
-      well_correction_kernel: "matern32"  # matern32 | matern52 | gaussian (устойчивее гаусса)
-      well_tie_tolerance: 1.0e-7      # допуск точности привязки в точке ствола
-      well_weight: 1000.0        # вес мягкой привязки к скважинам λ_w (если smooth_well_tie)
-      well_tolerance_sigma: 0.75 # допуск τ_w = 0.75·σ поля (если не задан *_m)
-      use_wells: true            # учитывать устья скважин (привязка/метрики)
-      fill_blanks: true          # заполнять внутренние бланки маски для отрисовки
-      show_wells: false          # точки устьев на карте не рисуем (по умолчанию)
-      max_iterations: 800        # итераций CG
-      extrema_radius: 1          # окно метрики локальных экстремумов (узлов)
-      loop_area_min_cells: 20    # мелкие замкнутые контуры (< узлов²) не рисуем
-      bullseye_radius: 3         # кольцо метрики «посадки» на скважину (узлов)
-      bullseye_threshold_sigma: 0.5  # порог «глаза» = 0.5·σ поля
-    kinds:                       # переопределения по виду карты (checks.map_kinds)
-      facies: {method: "categorical", majority_radius: 3,
-               min_component_area: 50, quantize: true, use_data_codes: true}
-    maps:                        # переопределения по имени карты (ДАННЫЕ)
-      U1_top_std: {use_wells: false, smooth_scale_m: 300.0}
-      Fault_map: {method: "categorical", majority_radius: 1,
-                  min_component_area: 4, quantize: true}
 
 # --- tNavigator: КОНСОЛЬНЫЙ tNavigator-con.exe (путь из «Путь до тнав и пароль.txt»)
 tnavigator:

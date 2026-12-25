@@ -80,7 +80,7 @@ markers:
   base:
     select: "next_below_top"          # следующая отбивка ниже кровли = подошва
     explicit_names_from: "markers.reservoir_base_names"
-    suffix_patterns: ["_BOT_", "_BOT", "BOT", "_BASE", "BASE"]
+    suffix_patterns: ["_BOT_", "_BOT", "BOT"]
   on_ambiguous: "failed"              # несколько равнозначных кандидатов → ошибка с перечнем
   on_missing: "failed"                # заглушки недопустимы (policy.placeholder_forbidden)
   ordering: "by_depth"                # bottom-first соблюдается автоматически (глубины модели)

@@ -13,12 +13,7 @@ from typing import Sequence
 
 
 def read_welltops(path: Path) -> dict[str, list[tuple[str, float]]]:
-    """Вернуть {well_name: [(marker, depth_m), ...]} из файла отбивок.
-
-    Если в файле есть метки строк (`*_top`/`*_base`), берётся строка КРОВЛИ:
-    импорт маркеров при паре строк усредняет глубины, и горизонт перестаёт
-    точно садиться на отбивку. Плоские таблицы без меток читаются как раньше.
-    """
+    """Вернуть {well_name: [(marker, depth_m), ...]} из файла отбивок."""
     path = Path(path)
     # ФОРМАТО-ОСОЗНАННОЕ ЧТЕНИЕ (round 205): штатный разбор принимал координаты за имена
     # скважин — на Petrel-файле второго объекта выходило 1405 «скважин» вместо 79, из-за
@@ -31,12 +26,10 @@ def read_welltops(path: Path) -> dict[str, list[tuple[str, float]]]:
             spec = importlib.util.spec_from_file_location("_pmt_read", tool)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)        # type: ignore[union-attr]
-            detailed, fmt = mod.parse_well_tops_detailed(path)
-            if detailed:
-                if any(str(row[3] or "").strip() for row in detailed):
-                    detailed, _sel = mod.select_marker_rows(detailed)
+            rows, fmt = mod.parse_well_tops(path)
+            if fmt == "petrel_well_tops" and rows:
                 grouped: dict[str, list[tuple[str, float]]] = {}
-                for w, m, d, _label in detailed:
+                for w, m, d in rows:
                     grouped.setdefault(str(w), []).append((str(m), float(d)))
                 return grouped
     except Exception:                           # noqa: BLE001 — остаётся прежний путь
@@ -101,37 +94,6 @@ def normalize_marker_wells(path: Path, canonical_names, *, inplace: bool = True)
         path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
     return {"found": True, "kept": kept, "dropped_rows": dropped,
             "unknown_wells": sorted(unknown)}
-
-
-def dedupe_marker_wells(path: Path, *, inplace: bool = True) -> dict:
-    """Убрать пары `*_top`/`*_base`, оставив строку кровли (метки — из онтологии).
-
-    Нужно, чтобы импорт маркеров tNavigator не усреднял глубины кровли и подошвы
-    (проверено по выгрузке `BAJ_markers.txt`: `1;2518.800/2497.900`). Пишет только
-    в переданный файл (каталог прогона); источник поля не изменяется.
-    """
-    path = Path(path)
-    if not path.is_file():
-        return {"found": False, "rows_before": 0, "rows_after": 0, "dropped": 0}
-    try:
-        import importlib.util
-        tool = Path(__file__).resolve().parents[1] / "tools" / "prepare_marker_table.py"
-        spec = importlib.util.spec_from_file_location("_pmt_dedupe", tool)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)                # type: ignore[union-attr]
-        rows, _fmt = mod.parse_well_tops_detailed(path)
-    except Exception as exc:                        # noqa: BLE001 — не ломаем прогон
-        return {"found": True, "verdict": "unverified", "reason": str(exc)}
-    if not rows or not any(str(row[3] or "").strip() for row in rows):
-        return {"found": True, "rows_before": len(rows), "rows_after": len(rows),
-                "dropped": 0, "verdict": "not_needed",
-                "reason": "метки строк отсутствуют — плоская таблица не меняется"}
-    selected, info = mod.select_marker_rows(rows)
-    if inplace and selected:
-        path.write_text(mod.to_flat_table([(w, m, d) for w, m, d, _l in selected]),
-                        encoding="utf-8")
-    info.update({"found": True, "verdict": "passed"})
-    return info
 
 
 def tops_summary(tops: dict[str, list[tuple[str, float]]],

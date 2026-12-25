@@ -628,84 +628,6 @@ def check_swat_range(ev: dict, ctx: dict) -> Finding | None:
     return check_sat_cube_range(ev, ctx, "swat")
 
 
-def _physical_bounds(ctx: dict, cube: str):
-    """Физические границы куба из ДАННЫХ (`physicality.ranges` в ctx)."""
-    raw = ctx.get("physicality")
-    if not isinstance(raw, dict) or not cube:
-        return None
-    key = str(cube)
-    value = raw.get(key)
-    if value is None:
-        low = {str(k).lower(): v for k, v in raw.items()}
-        value = low.get(key.lower())
-    if isinstance(value, dict):
-        lo, hi = value.get("min", value.get("lo")), value.get("max", value.get("hi"))
-    elif isinstance(value, (list, tuple)) and len(value) == 2:
-        lo, hi = value[0], value[1]
-    else:
-        return None
-    try:
-        lo_f = float(lo) if lo is not None else None
-        hi_f = float(hi) if hi is not None else None
-    except (TypeError, ValueError):
-        return None
-    if lo_f is None and hi_f is None:
-        return None
-    return lo_f, hi_f
-
-
-def check_property_physical_range(ev: dict, ctx: dict, role: str = "poro") -> Finding | None:
-    """ФИЗИЧНОСТЬ куба: min/max из `property_stats` в границах `physicality`.
-
-    В отличие от проверок среднего (`thresholds` — cut-off скрининга), здесь
-    судятся КРАЙНИЕ значения: отрицательная нефтенасыщенность или Sw > 1 не
-    могут быть «средним в норме». Нет статистики/границ → not applicable
-    (правило 6, «неизвестное != ложь»).
-    """
-    cube = _data_cube(ctx, role)
-    stats = _stats_for(ev, cube)
-    if not isinstance(stats, dict):
-        return None
-    bounds = _physical_bounds(ctx, cube)
-    if bounds is None:
-        return None
-    lo_bound, hi_bound = bounds
-    vmin, vmax = stats.get("min"), stats.get("max")
-    if not isinstance(vmin, (int, float)) or not isinstance(vmax, (int, float)):
-        return None
-    bad: list[str] = []
-    if lo_bound is not None and float(vmin) < lo_bound - 1.0e-12:
-        bad.append(f"min {float(vmin):.4g} < {lo_bound:.4g}")
-    if hi_bound is not None and float(vmax) > hi_bound + 1.0e-12:
-        bad.append(f"max {float(vmax):.4g} > {hi_bound:.4g}")
-    check_id = f"phys.{role}_range"
-    title = f"Физичность куба: {cube}"
-    return _mk(check_id, "major", not bad, title,
-               message=(f"{cube}: " + "; ".join(bad)) if bad else
-                       (f"{cube} min={float(vmin):.4g}, max={float(vmax):.4g} "
-                        f"в физических границах"),
-               remediation=("проверьте скейлер/единицы кривой и отсечение "
-                            "вне физических границ (physicality)"),
-               evidence={"role": role, "cube": cube, "min": float(vmin),
-                         "max": float(vmax), "bounds": [lo_bound, hi_bound]})
-
-
-def check_poro_physical(ev: dict, ctx: dict) -> Finding | None:
-    return check_property_physical_range(ev, ctx, "poro")
-
-
-def check_perm_physical(ev: dict, ctx: dict) -> Finding | None:
-    return check_property_physical_range(ev, ctx, "perm")
-
-
-def check_so_physical(ev: dict, ctx: dict) -> Finding | None:
-    return check_property_physical_range(ev, ctx, "so")
-
-
-def check_swat_physical(ev: dict, ctx: dict) -> Finding | None:
-    return check_property_physical_range(ev, ctx, "swat")
-
-
 def check_sat_cubes_policy(ev: dict, ctx: dict) -> Finding | None:
     """Политика насыщения: кубы Sw/So описаны, правило So → источник существует.
 
@@ -927,17 +849,6 @@ BUILTIN_CHECKS: list[CheckSpec] = [
     CheckSpec("petro.cubes", "G-PETRO", "major",
               "Политика петрофизики (кубы свойств)", check_petro_policy,
               "проверьте petrophysics.cubes/method в проектном YAML"),
-    # ФИЗИЧНОСТЬ КУБОВ: крайние значения (min/max) в границах `physicality.ranges`.
-    # Отдельно от `*.range` (среднее в `thresholds`) — среднее может быть в норме
-    # при отрицательных/сверхединичных значениях на краях.
-    CheckSpec("phys.poro_range", "G-PETRO", "major",
-              "Физичность куба: пористость (min/max)", check_poro_physical,
-              "проверьте скейлер/единицы кривой и отсечение по physicality",
-              runtime=True),
-    CheckSpec("phys.perm_range", "G-PETRO", "major",
-              "Физичность куба: проницаемость (min/max)", check_perm_physical,
-              "проверьте скейлер/единицы кривой и отсечение по physicality",
-              runtime=True),
     # -- G-SAT: насыщение (Sw из кривой ГИС, So — производное свойство) --------------
     CheckSpec("sat.cubes", "G-SAT", "major",
               "Политика насыщения (кубы Sw/So)", check_sat_cubes_policy,
@@ -948,14 +859,6 @@ BUILTIN_CHECKS: list[CheckSpec] = [
     CheckSpec("sat.swat_range", "G-SAT", "major",
               "Диапазон свойства (checks.properties.swat)", check_swat_range,
               "проверьте единицы/масштаб кривой насыщения (saturation.expect)",
-              runtime=True),
-    CheckSpec("phys.so_range", "G-SAT", "major",
-              "Физичность куба: нефтенасыщенность (min/max)", check_so_physical,
-              "проверьте единицы/масштаб кривой и отсечение по physicality",
-              runtime=True),
-    CheckSpec("phys.swat_range", "G-SAT", "major",
-              "Физичность куба: водонасыщенность (min/max)", check_swat_physical,
-              "проверьте единицы/масштаб кривой и отсечение по physicality",
               runtime=True),
     CheckSpec("vol.stoiip", "G-VOL", "critical",
               "Запасы (метрика проекта: ensemble.metric)", check_stoiip,

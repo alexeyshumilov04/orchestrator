@@ -51,35 +51,6 @@ structural:
   erosion_when_top_coverage_lt: 0.8   # порог покрытия отбивками (0..1):
                                       # покрытие BAJ 90% >= 0.8 -> агент решает, что врез НЕ нужен.
 
-# --- ФИЗИЧНОСТЬ ВЕЛИЧИН: скейлер/границы (ДАННЫЕ, не пороги скрининга) ---------
-# Это ФИЗИЧЕСКИЕ границы величин: значения вне них не имеют физического смысла
-# (например, нефтенасыщенность не может быть отрицательной). Пороги `thresholds`
-# выше — это cut-off скрининга, они для отбора интервалов/средних, а НЕ для
-# физического отсечения. Применяется в отрисовке карт (`maps.geology.physicality`)
-# и доступна проверкам/скриптам как единый источник. `null`/отсутствие стороны —
-# сторона не ограничена. Категориальные поля (коды фаций/литологии) сюда не входят.
-physicality:
-  method: "clip"                    # clip | normalize | none
-  ranges:
-    PORO: [0.0, 1.0]               # пористость — доля [0, 1]
-    PERM: [0.0, null]              # проницаемость неотрицательна
-    SWAT: [0.0, 1.0]               # водонасыщенность — доля [0, 1]
-    SO: [0.0, 1.0]                 # нефтенасыщенность — доля [0, 1]
-    SW: [0.0, 1.0]                 # кривая водонасыщенности LAS — доля [0, 1]
-    SWL: [0.0, 1.0]                # связанная водонасыщенность — доля [0, 1]
-    PHIE: [0.0, 1.0]               # пористость LAS — доля [0, 1]
-    KINT: [0.0, null]              # кривая KINT неотрицательна
-    HCPV: [0.0, null]              # объём углеводородов неотрицателен
-    PoreVolume: [0.0, null]        # объём пор неотрицателен
-    NetVolume: [0.0, null]     # объём породы неотрицателен
-    STOIIP: [0.0, null]        # запасы неотрицательны
-    STOIIP_calc: [0.0, null]   # расчётный куб запасов (HCPV/Bo) неотрицателен
-    Tl_thick: [0.0, null]      # толщина неотрицательна
-    Tl_thick_smooth: [0.0, null]   # сглаженная толщина неотрицательна
-    Tl_thick_vrez: [0.0, null]     # толщина с врезом неотрицательна
-    Dist_to_well: [0.0, null]      # расстояние до скважины неотрицательно
-    U1_top_std: [0.0, null]    # стандартное отклонение неотрицательно
-
 # --- контакты и флюиды (данные проекта, не код) -----------------------------
 contacts:
   owc_offset_m: 20.0              # ВНК = datum - offset (если контакт не по данным)
@@ -131,23 +102,22 @@ petrophysics:
   # БЛАНКИ (измерено, раунд 82): −999.2 — null-маркер, отсекать ДО статистики/интерполяции.
   null_values: [-999.2, -999.25, -999.0]
   # ЕДИНИЦЫ И ДИАПАЗОНЫ ПРОВЕРЯЮТСЯ ДО ПОСТРОЕНИЯ КУБА (ДАННЫЕ; правило G-PETRO).
-  # ИЗМЕРЕНО по 61 LAS (228 064 значения PHIE, 140 170 KINT; бланки исключены):
-  # PHIE — ДОЛИ: min 0.001, медиана 0.001, max 0.273; KINT — min 0, медиана 0.1,
-  # max 120.1 (семантика НЕ подтверждена). Прежние «проценты» были ошибкой
-  # разбора LAS (строка комментария принималась за кривую) — исправлено.
+  # Измерено по 61 LAS (230 271 значение): PHIE p10 2 / медиана 3 / p90 7 / max 11 —
+  # похоже на проценты; KINT медиана 0.78 / max 1.38 — семантика НЕ подтверждена.
+  # Проверка обязана давать failed с формулировкой «кривая вне ожидаемого диапазона /
+  # единицы не подтверждены», а не строить куб молча.
   expect:
-    PHIE: {units: "fraction", min: 0.0, max: 1.0}
+    PHIE: {units: "percent", min: 0.0, max: 35.0}
     KINT: {units: "not_permeability", min: 0.0, max: 5000.0}
-  # РЕШЕНИЕ ЗАКАЗЧИКА (раунд 84): KINT — НЕ проницаемость; PHIE — пористость.
-  # ФАКТИЧЕСКИЕ LAS поля: PHIE уже в долях (0.001…0.273), поэтому масштаб 1.0
-  # (ранее ошибочно 0.01 из-за неверной единицы). Масштаб — ДАННЫЕ, не код.
-  #   1) масштаб пористости: доля = значение × scale (здесь 1.0 — уже доли);
+  # РЕШЕНИЕ ЗАКАЗЧИКА (раунд 84): PHIE — В ПРОЦЕНТАХ (2…11 %), KINT — НЕ проницаемость.
+  # Отсюда два правила (ДАННЫЕ, правило 1):
+  #   1) масштаб пористости: доля = процент/100 (PHIE_scale);
   #   2) проницаемость НЕ берётся из KINT: PERM строится зависимостью от пористости
   #      (PERM = f(PORO)) штатным grid_property_calculator (подтверждён пробой);
   #      коэффициенты — из литературы (Литература/Моделирование петрофизики…),
   #      статус EVIDENCE_BACKED_CANDIDATE до подтверждения керном.
   scale:
-    PHIE: 1.0                       # LAS уже в долях (проверено по данным)
+    PHIE: 0.01                      # проценты → доли (0.02…0.11)
   perm_from_poro:
     enabled: true
     source_curve: "PORO"            # из пористости, а не из KINT
@@ -654,16 +624,6 @@ pipeline:
   - stage: "7. Петрофизика (PORO, PERM)"
     steps:
       - function: grid_property_interpolate_by_wells_log_3d
-        # ФИЗИЧНОСТЬ НА УРОВНЕ МОДЕЛИ (скейлер): штатное отсечение tNavigator
-        # `output_trunc_*` (аргументы есть в машинном шаблоне; type="clamp").
-        # PORO — доля [0, 1]; PERM — неотрицательна (верхняя граница физически
-        # не ограничена). Пороги скрининга `thresholds` сюда НЕ подставляются.
-        parameters:
-          output_trunc_use_min: true
-          output_trunc_min: 0.0
-          output_trunc_use_max: true
-          output_trunc_max: 1.0
-          output_trunc_type: "clamp"
         objects:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Poro", obj_type: "BlockedWells"}
@@ -674,11 +634,6 @@ pipeline:
           'zone=4,': 'zone=None,'
           'current_facies=None,': 'current_facies=0,'
       - function: grid_property_interpolate_by_wells_log_3d
-        parameters:
-          output_trunc_use_min: true
-          output_trunc_min: 0.0
-          output_trunc_use_max: false
-          output_trunc_type: "clamp"
         objects:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Perm", obj_type: "BlockedWells"}
@@ -712,14 +667,6 @@ pipeline:
       # замены зон (use_zone=False, zone=None): зонная форма куб НЕ создаёт.
       # Метод/вариограмма/кубы/пороги — политика `saturation:` (агент AG_PVT_SCAL).
       - function: grid_property_interpolate_by_wells_log_3d
-        # ФИЗИЧНОСТЬ НА УРОВНЕ МОДЕЛИ (скейлер): SWAT — доля [0, 1]. Тогда
-        # производное SO = 1 − SWAT автоматически остаётся в [0, 1].
-        parameters:
-          output_trunc_use_min: true
-          output_trunc_min: 0.0
-          output_trunc_use_max: true
-          output_trunc_max: 1.0
-          output_trunc_type: "clamp"
         objects:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Swat", obj_type: "BlockedWells"}
@@ -735,9 +682,7 @@ pipeline:
       # `grid_property_calculator` + `user_cut_for_filter` пустым объектом
       # (иначе в рендер попало бы чужое имя `CS_trend` из шаблона — правило 7).
       # Операторы порядка в формуле НЕ используются (в подтверждённых формулах их
-      # нет). Физичность обеспечивается на уровне модели: куб SWAT отсекается
-      # `output_trunc_*` в [0, 1] (шаг 8.2), поэтому SO = 1 − SWAT также в [0, 1];
-      # дополнительно карта проходит скейлер `physicality` и проверку `phys.so_range`.
+      # нет); диапазон физичности контролирует QA/QC-проверка `sat.so_range`.
       - function: grid_property_calculator
         parameters: {formula: "1-SWAT"}
         objects:
