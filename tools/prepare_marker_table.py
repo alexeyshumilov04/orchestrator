@@ -164,10 +164,14 @@ def parse_well_tops(path: Path) -> tuple[list[tuple[str, str, float]], str]:
 
 
 def to_flat_table(rows: list[tuple[str, str, float]]) -> str:
-    """Плоская таблица `Well Marker MD` (табуляция)."""
-    lines = ["Well\tMarker\tMD"]
-    lines += [f"{w}\t{m}\t{d:.2f}" for w, m, d in rows]
-    return "\n".join(lines) + "\n"
+    """Плоская таблица `Well Marker MD` (табуляция) БЕЗ строки заголовка.
+
+    tNavigator-импорт `marker_import_txt_format` читает файл с `skip_lines=0`:
+    первая строка должна быть данными. Заголовок `Well Marker MD` он пытается
+    разобрать как глубину и падает (`'md' (float) value is expected`).
+    Имена колонок задаются в шаблоне импорта, а не в файле.
+    """
+    return "\n".join(f"{w}\t{m}\t{d:.2f}" for w, m, d in rows) + "\n"
 
 
 def main() -> int:

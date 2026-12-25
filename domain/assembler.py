@@ -49,7 +49,12 @@ class WorkflowAssembler:
         for root in (self.data_root, self.stage_dir):
             if root is None or not root.exists():
                 continue
-            hits = sorted(root.glob(pattern))
+            # AppleDouble-файлы (._*.las и т.п.) — служебный мусор macOS, не
+            # данные. В glob для tNavigator их включать нельзя: импорт LAS
+            # получает мнимые «скважины»/битые файлы. Исключаем на уровне
+            # развёртки списка файлов, а не только в статистике.
+            hits = [p for p in sorted(root.glob(pattern))
+                    if p.is_file() and not p.name.startswith("._")]
             if hits:
                 return [str(p.relative_to(root)).replace("\\", "/") for p in hits]
         return []

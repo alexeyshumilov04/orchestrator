@@ -222,19 +222,24 @@ maps:
     default:
       smooth_scale_m: 400.0      # масштаб сглаживания |∇u|²-регуляризации, м
       data_weight: 1.0           # вес удержания исходной формы λ_d
-      well_weight: 1000.0        # вес мягкой привязки к скважинам λ_w
+      hard_well_tie: false       # точная привязка к скважинам (4-узловая/ядерная): даёт локальные аномалии, по умолчанию выкл.
+      smooth_well_tie: false     # мягко подтягивать сглаживатель к скважинам (по умолчанию нет)
+      well_correction_range_m: 800.0  # радиус гладкого ядра для невязок к скважинам, м (только при hard_well_tie)
+      well_correction_kernel: "matern32"  # matern32 | matern52 | gaussian (устойчивее гаусса)
+      well_tie_tolerance: 1.0e-7      # допуск точности привязки в точке ствола
+      well_weight: 1000.0        # вес мягкой привязки к скважинам λ_w (если smooth_well_tie)
       well_tolerance_sigma: 0.75 # допуск τ_w = 0.75·σ поля (если не задан *_m)
       use_wells: true            # учитывать устья скважин (привязка/метрики)
       fill_blanks: true          # заполнять внутренние бланки маски для отрисовки
-      show_wells: true          # точки устьев на карте не рисуем (по умолчанию)
+      show_wells: false          # точки устьев на карте не рисуем (по умолчанию)
       max_iterations: 800        # итераций CG
       extrema_radius: 1          # окно метрики локальных экстремумов (узлов)
       loop_area_min_cells: 20    # мелкие замкнутые контуры (< узлов²) не рисуем
       bullseye_radius: 3         # кольцо метрики «посадки» на скважину (узлов)
       bullseye_threshold_sigma: 0.5  # порог «глаза» = 0.5·σ поля
     kinds:                       # переопределения по виду карты (checks.map_kinds)
-      facies: {method: "categorical", majority_radius: 1,
-               min_component_area: 3, quantize: true, use_data_codes: true}
+      facies: {method: "categorical", majority_radius: 3,
+               min_component_area: 50, quantize: true, use_data_codes: true}
     maps:                        # переопределения по имени карты (ДАННЫЕ)
       U1_top_std: {use_wells: false, smooth_scale_m: 300.0}
       Fault_map: {method: "categorical", majority_radius: 1,

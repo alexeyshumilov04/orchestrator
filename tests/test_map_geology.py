@@ -367,7 +367,7 @@ def test_exact_well_tie() -> None:
 
 
 def test_marker_selection() -> None:
-    from tools.prepare_marker_table import select_marker_rows
+    from tools.prepare_marker_table import select_marker_rows, to_flat_table
 
     rows = [
         ("1", "M1", 100.0, "M1_top"),
@@ -385,6 +385,11 @@ def test_marker_selection() -> None:
           kept.get(("2", "M1")) == 300.0 and len(selected) == 3, str(selected))
     check("markers: отчёт содержит сколько строк отброшено",
           info.get("dropped") == 2, str(info))
+    flat = to_flat_table([(w, m, d) for w, m, d, _l in selected])
+    first = (flat.splitlines() or [""])[0]
+    check("markers: плоская таблица для tNavigator без заголовка (первая строка — данные)",
+          first.split("\t")[0] not in ("Well", "well") and first == "1\tM1\t100.00",
+          repr(first))
 
 
 def test_physicality_checks() -> None:
@@ -433,6 +438,7 @@ def test_render_physicality_and_tie() -> None:
     cfg = load_config()
     style_on = style_for(geology_style(cfg), "saturation", "SYN_SO")
     style_on["smooth_scale_m"] = 100.0
+    style_on["hard_well_tie"] = True
     rules = phys.load_rules({
         "physicality": {"method": "clip", "ranges": {"SYN_SO": [0.0, 1.0]}}
     }, None)
@@ -465,8 +471,65 @@ def test_render_physicality_and_tie() -> None:
         check("render: отчёт привязки показывает источник наблюдения",
               (geo.get("well_source") or {}).get("source") == "synthetic"
               or wd.get("sources") == ["synthetic"], str(geo.get("well_source")))
+        # по умолчанию жёсткая привязка выключена: карта гладкая, отклонение
+        # от скважины измеряется, но не «дожимается» локальными выбросами
+        style_off = dict(style_on)
+        style_off["hard_well_tie"] = False
+        res_off = render_map_detailed(
+            src, base / "so_off.png", title="SYN-off", style=style_off,
+            kind="saturation", well_samples=samples, physicality=rules,
+            name="SYN_SO")
+        geo_off = (res_off or {}).get("geology") or {}
+        wd_off = geo_off.get("well_deviation") or {}
+        check("render: по умолчанию hard_well_tie выключен, отклонение измеряется",
+              (geo_off.get("well_pin") or {}).get("applied") is False
+              and wd_off.get("max_abs") is not None
+              and wd_off.get("max_abs") > 1e-9,
+              str((geo_off.get("well_pin"), wd_off))[:240])
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_smooth_well_tie() -> None:
+    import numpy as np
+    from domain.map_geology import (FieldGrid, tie_wells_smooth,
+                                    tie_categorical_smooth, bilinear_value)
+
+    ny, nx = 40, 40
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    base = 0.001 * xx + 0.002 * yy
+    field = FieldGrid(values=base, x0=0.0, y0=0.0, dx=50.0, dy=50.0)
+    samples = [
+        {"well": "W1", "x": 7 * 50.0 + 17.0, "y": 9 * 50.0 + 23.0,
+         "value": 0.45, "source": "synthetic"},
+        {"well": "W2", "x": 12 * 50.0 + 5.0, "y": 4 * 50.0 + 30.0,
+         "value": 0.02, "source": "synthetic"},
+    ]
+    tied, info = tie_wells_smooth(
+        base, samples, field=field, range_m=400.0, kernel="matern32")
+    check("smooth tie: значение в точке скважины точно равно наблюдению",
+          info.get("exact") is True and float(info.get("max_abs") or 1.0) < 1e-9,
+          str(info)[:240])
+    check("smooth tie: поправка распределена по площади, а не в 4 узлах",
+          int(np.sum(np.abs(tied - base) > 1e-12)) > 100,
+          str(int(np.sum(np.abs(tied - base) > 1e-12))))
+    tied_b, info_b = tie_wells_smooth(
+        base, samples, field=field, range_m=400.0, kernel="matern32",
+        bounds=type("B", (), {"lo": 0.0, "hi": 1.0})())
+    check("smooth tie: физические границы и точность у скважин",
+          info_b.get("exact") is True
+          and float(np.min(tied_b)) >= -1e-9 and float(np.max(tied_b)) <= 1.0 + 1e-9,
+          str(info_b)[:240])
+    cats = np.full((ny, nx), 2.0)
+    tc, ic = tie_categorical_smooth(
+        cats, [{"well": "W1", "x": 7 * 50.0 + 17.0, "y": 9 * 50.0 + 23.0,
+                "value": 3.0, "source": "synthetic"}],
+        field=field, range_m=400.0, smooth_sigma_m=100.0)
+    check("smooth tie: категориальный класс в скважине равен наблюдению",
+          float(tc[9, 7]) == 3.0 and ic.get("exact") is True,
+          str(ic)[:240])
+    check("smooth tie: класс не превращается в одиночную клетку",
+          int(np.sum(tc == 3.0)) >= 3, str(int(np.sum(tc == 3.0))))
 
 
 def main() -> int:
@@ -478,6 +541,7 @@ def main() -> int:
     test_render_and_style()
     test_physicality_scaler()
     test_exact_well_tie()
+    test_smooth_well_tie()
     test_marker_selection()
     test_physicality_checks()
     test_render_physicality_and_tie()

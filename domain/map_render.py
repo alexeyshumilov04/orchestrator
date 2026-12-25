@@ -261,10 +261,13 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
     """Применить обработку из `style` → (FieldGrid, отчёт, метод).
 
     Порядок: обработка (сглаживание/категориальная фильтрация) → заполнение
-    внутренних бланков → ФИЗИЧНОСТЬ (скейлер из данных) → жёсткая привязка к
-    независимым скважинным значениям. Привязка идёт ПОСЛЕ скейлера, чтобы
-    значение в точке скважины точно совпало с наблюдением; если наблюдение
-    само вне физических границ, это фиксируется в отчёте (``physicality.wells``).
+    внутренних бланков → ФИЗИЧНОСТЬ (скейлер из данных) → при необходимости
+    гладкая привязка к скважинам. По умолчанию точная привязка ВЫКЛЮЧЕНА
+    (`hard_well_tie: false`): она даёт локальные аномалии у скважин, если
+    скважинное среднее по интервалу не соответствует вертикальному среднему
+    карты. `hard_well_tie: true` возвращает точное совпадение ценой таких
+    аномалий; отклонение сглаженной карты от скважин всё равно пишется в
+    отчёт (`well_deviation`).
     """
     from . import map_geology as geo
     from . import physicality as phys
@@ -275,13 +278,19 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
         return field, {"method": "none", "applied": False,
                        "reason": "вид карты не классифицирован"}, "none"
     use_wells = bool(_style_value(style, "use_wells", True))
+    hard_tie = bool(_style_value(style, "hard_well_tie", False))
     # Мягкая привязка — по НЕЗАВИСИМЫМ скважинным значениям в точках ствола,
-    # если они есть; иначе (совместимость) — по устьям. Жёсткая привязка ниже
+    # если они есть; иначе (совместимость) — по устьям. Гладкая привязка ниже
     # всё равно доводит значение в точке скважины до наблюдения точно.
     if well_samples:
         cells = geo.sample_cells(field, well_samples) if use_wells else []
     else:
         cells = geo.well_cells(field, wells_xy) if use_wells else []
+    well_points = [(float(s.get("x")), float(s.get("y")))
+                   for s in (well_samples or [])
+                   if isinstance(s, dict) and s.get("x") is not None
+                   and s.get("y") is not None
+                   and np.isfinite(float(s["x"])) and np.isfinite(float(s["y"]))]
     report: dict = {"method": method}
     if method == "categorical":
         codes = _style_value(style, "quantize_codes", None)
@@ -303,11 +312,16 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
             tolerance = float(tol_sigma) * std
         else:
             tolerance = None
+        # Мягкую привязку к скважинам в самом сглаживателе по умолчанию НЕ
+        # включаем: иначе он подтягивает поле к скважинам локально, а гладкая
+        # привязка ниже всё равно должна довести до точного значения. Явное
+        # `smooth_well_tie: true` возвращает прежнее поведение.
+        smooth_wells = cells if bool(_style_value(style, "smooth_well_tie", False)) else []
         out, info = geo.regularized_smooth(
             field,
             scale_m=float(_style_value(style, "smooth_scale_m", 200.0)),
             data_weight=float(_style_value(style, "data_weight", 1.0)),
-            wells=cells, well_tolerance=tolerance,
+            wells=smooth_wells, well_tolerance=tolerance,
             well_weight=float(_style_value(style, "well_weight", 1000.0)),
             max_iterations=int(_style_value(style, "max_iterations", 300)),
             tolerance=float(_style_value(style, "tolerance", 1.0e-10)),
@@ -316,11 +330,14 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
     new_field = type(field)(values=out, x0=field.x0, y0=field.y0,
                             dx=field.dx, dy=field.dy)
     # внутренние бланки (дыры маски внутри контура данных) заполняются для
-    # отрисовки, чтобы карта не имела белого разрыва; внешняя граница не растёт
+    # отрисовки, чтобы карта не имела белого разрыва; если скважина лежит ВНЕ
+    # исходного контура — добавляем её точку в выпуклую оболочку, и карта
+    # доходит до неё плавным продолжением (а не заплатой из 4 узлов).
     if bool(_style_value(style, "fill_blanks", True)):
         fill_method = "nearest" if method == "categorical" else "harmonic"
-        new_field, fill_info = geo.fill_internal_blanks(new_field,
-                                                        method=fill_method)
+        new_field, fill_info = geo.fill_internal_blanks(
+            new_field, method=fill_method,
+            extra_points=(well_points if use_wells and hard_tie else None))
         report["fill"] = fill_info
     # -- ФИЗИЧНОСТЬ: скейлер из данных (диапазоны — проектный YAML) -----------
     rules = physicality if physicality is not None else phys.load_rules({}, None)
@@ -342,17 +359,30 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
             "method": str(getattr(rules, "method", "clip") or "clip"),
             "applied": False,
             "reason": "физический диапазон величины не задан в данных"}
-    # -- ТОЧНАЯ ПРИВЯЗКА К СКВАЖИНАМ (после скейлера) -------------------------
-    if use_wells and well_samples:
+    # -- ПРИВЯЗКА К СКВАЖИНАМ (после скейлера) --------------------------------
+    if use_wells and well_samples and hard_tie:
+        corr_range = float(_style_value(style, "well_correction_range_m", 800.0))
+        corr_kernel = str(_style_value(style, "well_correction_kernel",
+                                       "matern32") or "matern32")
+        tie_tol = float(_style_value(style, "well_tie_tolerance", 1.0e-7))
         if method == "categorical":
-            pinned, pin_info = geo.pin_well_values(
+            pinned, pin_info = geo.tie_categorical_smooth(
                 new_field.values, well_samples, field=new_field,
-                categorical=True)
+                smooth_sigma_m=float(_style_value(style, "smooth_scale_m", 400.0)),
+                tolerance=tie_tol)
+            if not pin_info.get("applied"):
+                # деградация без scipy: старая точечная привязка (хотя бы класс
+                # в узле), причина остаётся в отчёте
+                fallback, fb_info = geo.pin_well_values(
+                    new_field.values, well_samples, field=new_field,
+                    categorical=True)
+                pinned, pin_info = fallback, {**fb_info,
+                                              "fallback_reason": pin_info.get("reason")}
         else:
-            pinned, pin_info = geo.tie_wells_exact(
+            pinned, pin_info = geo.tie_wells_smooth(
                 new_field.values, well_samples, field=new_field,
-                categorical=False,
-                bounds=(bounds if bounds is not None else None))
+                bounds=(bounds if bounds is not None else None),
+                range_m=corr_range, kernel=corr_kernel, tolerance=tie_tol)
         new_field = type(field)(values=pinned, x0=field.x0, y0=field.y0,
                                 dx=field.dx, dy=field.dy)
         report["well_pin"] = {k: v for k, v in pin_info.items()
@@ -374,6 +404,13 @@ def _geology_process(field, *, style: dict, kind: str, wells_xy: list,
                                          "value": float(raw)})
             if out_of_range:
                 phys_report["wells_out_of_range"] = out_of_range
+    else:
+        report["well_pin"] = {
+            "applied": False, "enabled": False,
+            "reason": ("жёсткая привязка к скважинам отключена "
+                       "(hard_well_tie=false): карта — сглаженная модель; "
+                       "отклонения в скважинах — в well_deviation"),
+        }
     return new_field, report, method
 
 
@@ -389,8 +426,9 @@ def render_map_detailed(source: Path, out_png: Path, *,
 
     Если `style` задан и включён — значения обрабатываются `domain.map_geology`,
     метрики «до/после» пишутся в ``geology``. ``well_samples`` — независимые
-    скважинные наблюдения (``domain.map_wells``): после скейлера они жёстко
-    фиксируются в узлах карты. Без `style` — прежнее поведение (триангуляция
+    скважинные наблюдения (``domain.map_wells``): при `hard_well_tie: true`
+    они фиксируются в точках карты точно; по умолчанию — только измеряются
+    (``well_deviation``). Без `style` — прежнее поведение (триангуляция
     облака точек), обратная совместимость сохраняется.
     """
     if not available():
@@ -429,7 +467,11 @@ def render_map_detailed(source: Path, out_png: Path, *,
         return None
     wells_xy = [(float(w[0]), float(w[1])) for w in (wells or [])
                 if isinstance(w, (list, tuple)) and len(w) >= 2]
-    cells = geo.well_cells(field, wells_xy)
+    well_cells = geo.well_cells(field, wells_xy)
+    # Метрику «бычьих глаз» считаем в точках ПРИВЯЗКИ (середина ствола), а не
+    # только по устьям: именно там раньше возникали одиночные цветные клетки.
+    tie_cells = geo.sample_cells(field, well_samples) if well_samples else []
+    cells = tie_cells or well_cells
     threshold = _style_value(style, "bullseye_threshold", None)
     if threshold is None:
         sigma = _style_value(style, "bullseye_threshold_sigma", None)
@@ -463,7 +505,7 @@ def render_map_detailed(source: Path, out_png: Path, *,
         # независимых скважинных значений нет: сравниваем с исходной картой
         # (это НЕ привязка к данным скважины — помечено source)
         report["well_deviation"] = {
-            **geo.well_deviation_stats(new_field.values, cells),
+            **geo.well_deviation_stats(new_field.values, well_cells),
             "source": "map_cell"}
         report["wells"] = len(wells_xy)
     report["cells"] = len(cells)

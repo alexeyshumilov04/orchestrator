@@ -679,6 +679,455 @@ def tie_wells_exact(values: np.ndarray, samples: list[dict] | None, *,
     }
 
 
+def _kernel_value(distance, range_m: float, kernel: str = "gaussian",
+                  ) -> np.ndarray:
+    """Положительно определённое ядро для гладкой поправки.
+
+    ``matern32``/``matern52`` устойчивее гауссова при близких скважинах;
+    ``gaussian`` оставлен для обратной совместимости с прежними тестами.
+    """
+    d = np.asarray(distance, dtype=float)
+    length = max(float(range_m), 1.0e-9)
+    kind = str(kernel or "gaussian").strip().lower()
+    if kind == "matern32":
+        rho = np.sqrt(3.0) * d / length
+        return (1.0 + rho) * np.exp(-rho)
+    if kind == "matern52":
+        rho = np.sqrt(5.0) * d / length
+        return (1.0 + rho + rho * rho / 3.0) * np.exp(-rho)
+    return np.exp(-(d / length) ** 2 / 2.0)
+
+
+def _kernel_matrix(field: FieldGrid, points: list[tuple[float, float]],
+                   range_m: float, *, at_nodes: bool = False,
+                   kernel: str = "gaussian") -> np.ndarray:
+    """Матрица «значение ядра k в точке наблюдения j» (с билинейным оператором).
+
+    Строка j — те же 4 узла и веса, по которым потом проверяется совпадение
+    карты со скважиной (`well_tie_stats`). Поэтому решение системы даёт точное
+    значение в ТОЧКЕ ствола, а не только в ближайшем узле. ``at_nodes=True`` —
+    ограничения заданы в центрах узлов (категориальная карта): там оператор
+    тождественный, включая крайние узлы сетки.
+    """
+    m = len(points)
+    out = np.zeros((m, m), dtype=float)
+    r2 = max(float(range_m), 1.0e-9) ** 2
+    for j, (xj, yj) in enumerate(points):
+        if at_nodes:
+            if abs(float(field.dx)) <= 0.0 or abs(float(field.dy)) <= 0.0:
+                continue
+            ix = int(round((xj - field.x0) / field.dx))
+            iy = int(round((yj - field.y0) / field.dy))
+            if not (0 <= ix < field.nx and 0 <= iy < field.ny):
+                continue
+            nodes, weights = [(iy, ix)], [1.0]
+        else:
+            got = bilinear_weights(field, xj, yj)
+            if got is None:
+                continue
+            nodes, weights = got
+        for k, (xk, yk) in enumerate(points):
+            total = 0.0
+            for (iy, ix), w in zip(nodes, weights):
+                nx = field.x0 + float(ix) * field.dx
+                ny = field.y0 + float(iy) * field.dy
+                total += float(w) * float(_kernel_value(
+                    np.hypot(nx - xk, ny - yk), range_m, kernel))
+            out[j, k] = total
+    return out
+
+
+def _solve_kernel_weights(matrix: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Решить систему коэффициентов ядра устойчиво (solve → lstsq при плохой матрице)."""
+    try:
+        cond = float(np.linalg.cond(matrix))
+        if np.isfinite(cond) and cond < 1.0e12:
+            return np.linalg.solve(matrix, rhs)
+    except Exception:                               # noqa: BLE001
+        pass
+    try:
+        weights, *_ = np.linalg.lstsq(matrix, rhs, rcond=None)
+        return np.asarray(weights, dtype=float)
+    except Exception:                               # noqa: BLE001
+        return np.zeros_like(rhs, dtype=float)
+
+
+def _apply_kernel_correction(field: FieldGrid,
+                             points: list[tuple[float, float]],
+                             weights: np.ndarray, range_m: float,
+                             kernel: str = "gaussian") -> np.ndarray:
+    """Поле поправки: сумма гладких ядер с коэффициентами ``weights``."""
+    X, Y = field.coordinates()
+    corr = np.zeros(field.values.shape, dtype=float)
+    for (x, y), weight in zip(points, np.asarray(weights, dtype=float)):
+        if not np.isfinite(weight) or float(weight) == 0.0:
+            continue
+        corr += float(weight) * _kernel_value(
+            np.hypot(X - float(x), Y - float(y)), range_m, kernel)
+    return corr
+
+
+def _convex_hull_points(points: np.ndarray) -> np.ndarray:
+    """Выпуклая оболочка (монотонная цепочка) без scipy.spatial.
+
+    Нужна как fallback, когда scipy не установлен: заполнение внутренних
+    бланков и продление карты до внешних скважин не должны молча отключаться.
+    """
+    pts = sorted({(float(x), float(y)) for x, y in np.asarray(points, dtype=float)})
+
+    def cross(o, a, b):
+        return ((a[0] - o[0]) * (b[1] - o[1])
+                - (a[1] - o[1]) * (b[0] - o[0]))
+
+    if len(pts) <= 2:
+        return np.asarray(pts, dtype=float).reshape(-1, 2)
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    return np.asarray(hull, dtype=float)
+
+
+def _points_in_convex(points: np.ndarray, hull: np.ndarray) -> np.ndarray:
+    """Точки внутри выпуклого многоугольника (hull — вершины в обходе)."""
+    pts = np.asarray(points, dtype=float)
+    poly = np.asarray(hull, dtype=float)
+    if poly.shape[0] < 3:
+        return np.zeros(pts.shape[0], dtype=bool)
+    inside = np.ones(pts.shape[0], dtype=bool)
+    scale = max(1.0, float(np.nanmax(np.abs(pts))) if pts.size else 1.0)
+    eps = 1.0e-9 * scale
+    for i in range(poly.shape[0]):
+        a = poly[i]
+        b = poly[(i + 1) % poly.shape[0]]
+        cross = ((b[0] - a[0]) * (pts[:, 1] - a[1])
+                 - (b[1] - a[1]) * (pts[:, 0] - a[0]))
+        inside &= cross >= -eps
+    return inside
+
+
+def _gaussian_filter2d(arr: np.ndarray, sigma_y: float, sigma_x: float) -> np.ndarray:
+    """Gaussian-сглаживание 2D без обязательного scipy (constant=0 на краях)."""
+    arr = np.asarray(arr, dtype=float)
+    try:
+        from scipy.ndimage import gaussian_filter             # type: ignore
+        return gaussian_filter(arr, sigma=(sigma_y, sigma_x),
+                               mode="constant", cval=0.0)
+    except Exception:                               # noqa: BLE001 — fallback numpy
+        def kernel(sigma: float) -> np.ndarray:
+            sigma = max(float(sigma), 1.0e-6)
+            radius = max(1, int(round(4.0 * sigma)))
+            x = np.arange(-radius, radius + 1, dtype=float)
+            k = np.exp(-0.5 * (x / sigma) ** 2)
+            return k / k.sum()
+
+        ky, kx = kernel(sigma_y), kernel(sigma_x)
+        out = arr
+        # по столбцам (Y), затем по строкам (X); np.convolve(mode="same") —
+        # нулевое продолжение за границей, как cval=0 у scipy.
+        out = np.apply_along_axis(
+            lambda col: np.convolve(col, ky, mode="same"), 0, out)
+        out = np.apply_along_axis(
+            lambda row: np.convolve(row, kx, mode="same"), 1, out)
+        return out
+
+
+def tie_wells_smooth(values: np.ndarray, samples: list[dict] | None, *,
+                     field: FieldGrid, bounds=None,
+                     range_m: float = 800.0,
+                     kernel: str = "matern32",
+                     tolerance: float = 1.0e-7
+                     ) -> tuple[np.ndarray, dict]:
+    """Точная, но гладкая привязка карты к скважинным наблюдениям.
+
+    Невязки в точках стволов интерполируются гладким положительно
+    определённым ядром (Matérn по умолчанию) с радиусом ``range_m`` и
+    итеративно уточняются до машинной точности. В отличие от
+    ``tie_wells_exact`` в одиночку поправка распределена по площади, а не
+    сосредоточена в 4 узлах, поэтому не даёт одиночных «иголок».
+    """
+    arr = np.asarray(values, dtype=float).copy()
+    points: list[tuple[float, float]] = []
+    rows: list[dict] = []
+    skipped: list[dict] = []
+    sample_conflicts: list[dict] = []
+    filled_well_nodes: list[dict] = []
+    seen: dict[tuple[float, float], float] = {}
+
+    for sample in samples or []:
+        if not isinstance(sample, dict):
+            continue
+        raw = sample.get("value")
+        if not isinstance(raw, (int, float)) or not np.isfinite(float(raw)):
+            skipped.append({"well": sample.get("well"), "reason": "нет значения"})
+            continue
+        x, y = sample.get("x"), sample.get("y")
+        if x is None or y is None or not np.isfinite(float(x)) \
+                or not np.isfinite(float(y)):
+            skipped.append({"well": sample.get("well"), "reason": "нет координат"})
+            continue
+        x, y = float(x), float(y)
+        key = (round(x, 4), round(y, 4))
+        target = float(raw)
+        if key in seen:
+            if abs(seen[key] - target) > tolerance:
+                sample_conflicts.append({
+                    "well": str(sample.get("well") or ""),
+                    "value": target, "previous": float(seen[key]),
+                    "reason": "несколько скважин в одной точке с разными значениями"})
+            continue
+        got = bilinear_weights(field, x, y)
+        if got is None:
+            skipped.append({"well": sample.get("well"),
+                            "reason": "вне сетки карты"})
+            continue
+        nodes, weights = got
+        if any(not np.isfinite(float(arr[iy, ix])) for iy, ix in nodes):
+            # Последний рубеж: расширение области данных уже сделано в
+            # fill_internal_blanks(extra_points=...), но если узел всё же пуст —
+            # локально берём ближайшее конечное значение (без него привязка
+            # невозможна). Это фиксируется в отчёте.
+            for iy, ix in nodes:
+                if not np.isfinite(float(arr[iy, ix])):
+                    nearest = _nearest_finite(field, iy, ix)
+                    if nearest is None:
+                        continue
+                    arr[iy, ix] = nearest
+                    filled_well_nodes.append({"well": sample.get("well"),
+                                              "cell": [iy, ix],
+                                              "value": float(nearest)})
+            if any(not np.isfinite(float(arr[iy, ix])) for iy, ix in nodes):
+                skipped.append({"well": sample.get("well"),
+                                "reason": "узел интерполяции — бланк"})
+                continue
+        current = sum(float(w) * float(arr[iy, ix])
+                      for (iy, ix), w in zip(nodes, weights))
+        points.append((x, y))
+        seen[key] = target
+        rows.append({"sample": sample, "nodes": nodes, "weights": weights,
+                     "target": target, "current": float(current),
+                     "source": str(sample.get("source") or "")})
+
+    if not rows:
+        return arr, {"applied": False, "checked": 0, "max_abs": None,
+                     "reason": "нет скважинных значений в узлах карты",
+                     "skipped": skipped, "conflicts": [],
+                     "sample_conflicts": sample_conflicts,
+                     "filled_well_nodes": filled_well_nodes,
+                     "method": "gaussian_kernel"}
+
+    residuals0 = np.asarray([row["target"] - row["current"] for row in rows],
+                            dtype=float)
+    convergence = min(float(tolerance), 1.0e-10)
+    initial_residual_max = (float(np.max(np.abs(residuals0)))
+                            if residuals0.size else None)
+    clipped_total = 0
+    clipped_last = 0
+    correction = np.zeros_like(arr, dtype=float)
+    iterations = 0
+    # Матрица ядра постоянна; на каждом проходе решаем C·α = невязка и
+    # добавляем гладкое поле. Отсечение по физическим границам может слегка
+    # сдвинуть поле — следующий проход возвращает точность в скважинах.
+    matrix = _kernel_matrix(field, points, range_m, kernel=kernel)
+    for iterations in range(1, 61):
+        residual_vector = np.asarray([
+            row["target"] - sum(float(w) * float(arr[iy, ix])
+                               for (iy, ix), w in zip(row["nodes"], row["weights"]))
+            for row in rows], dtype=float)
+        if float(np.max(np.abs(residual_vector))) <= convergence:
+            break
+        weights = _solve_kernel_weights(matrix, residual_vector)
+        correction = _apply_kernel_correction(
+            field, points, weights, range_m, kernel=kernel)
+        finite = np.isfinite(arr)
+        arr = np.where(finite, arr + correction, np.nan)
+        clipped_last = 0
+        if bounds is not None:
+            if bounds.lo is not None:
+                mask = finite & (arr < bounds.lo)
+                clipped_last += int(mask.sum())
+                arr[mask] = bounds.lo
+            if bounds.hi is not None:
+                mask = finite & (arr > bounds.hi)
+                clipped_last += int(mask.sum())
+                arr[mask] = bounds.hi
+        clipped_total += clipped_last
+
+    residuals: list[dict] = []
+    for row in rows:
+        value = sum(float(w) * float(arr[iy, ix])
+                    for (iy, ix), w in zip(row["nodes"], row["weights"]))
+        residual = value - row["target"]
+        residuals.append({
+            "well": str(row["sample"].get("well") or ""),
+            "value": float(value), "target": float(row["target"]),
+            "deviation": float(residual), "source": row["source"]})
+    max_abs = max((abs(r["deviation"]) for r in residuals), default=0.0)
+    conflicts = [r for r in residuals if abs(r["deviation"]) > tolerance]
+    return arr, {
+        "applied": True,
+        "checked": len(residuals),
+        "max_abs": float(max_abs),
+        "mean": float(np.mean([r["deviation"] for r in residuals]))
+        if residuals else None,
+        "exact": not conflicts,
+        "skipped": skipped,
+        "conflicts": conflicts,
+        "sample_conflicts": sample_conflicts,
+        "physical_clipped": clipped_total,
+        "physical_clipped_last": clipped_last,
+        "filled_well_nodes": filled_well_nodes,
+        "wells": residuals,
+        "method": "kernel_residual_iterative",
+        "kernel": str(kernel),
+        "range_m": float(range_m),
+        "residual_max_initial": initial_residual_max,
+        "iterations": int(iterations),
+        "correction_max": float(np.nanmax(np.abs(correction)))
+        if np.isfinite(correction).any() else None,
+    }
+
+
+def _categorical_constraints(field: FieldGrid, samples: list[dict] | None,
+                             values: np.ndarray
+                             ) -> tuple[list[dict], list[dict], list[dict]]:
+    """Категориальные наблюдения → ограничения в ближайших узлах сетки."""
+    groups: dict[tuple[int, int], list[dict]] = {}
+    order: list[tuple[int, int]] = []
+    skipped: list[dict] = []
+    for sample in samples or []:
+        if not isinstance(sample, dict):
+            continue
+        raw = sample.get("value")
+        if not isinstance(raw, (int, float)) or not np.isfinite(float(raw)):
+            skipped.append({"well": sample.get("well"), "reason": "нет значения"})
+            continue
+        cell = _sample_cell(field, sample)
+        if cell is None or not np.isfinite(float(values[cell[0], cell[1]])):
+            skipped.append({"well": sample.get("well"),
+                            "reason": "вне сетки карты"})
+            continue
+        if cell not in groups:
+            groups[cell] = []
+            order.append(cell)
+        groups[cell].append(sample)
+    chosen: list[dict] = []
+    conflicts: list[dict] = []
+    for cell in order:
+        group = groups[cell]
+        values_list = [float(g.get("value")) for g in group]
+        target = float(round(values_list[0]))
+        if any(abs(float(round(v)) - target) > 1.0e-9 for v in values_list):
+            conflicts.append({"cell": [cell[0], cell[1]],
+                              "wells": [str(g.get("well")) for g in group],
+                              "values": values_list})
+            continue
+        chosen.append({"cell": cell, "target": target,
+                       "wells": [str(g.get("well")) for g in group]})
+    return chosen, conflicts, skipped
+
+
+def tie_categorical_smooth(values: np.ndarray, samples: list[dict] | None, *,
+                           field: FieldGrid, range_m: float = 800.0,
+                           smooth_sigma_m: float = 400.0,
+                           tolerance: float = 1.0e-7
+                           ) -> tuple[np.ndarray, dict]:
+    """Гладкая привязка категориальной карты к скважинам.
+
+    Вместо закрашивания одной клетки: классы переводятся в гладкие поля
+    вероятностей (Gaussian), затем гладкими ядрами в узлах скважин
+    выставляются наблюдаемые классы. Итоговый класс — argmax вероятностей.
+    Так класс в скважине соблюдается точно, но не превращается в одиночную
+    цветную клетку.
+    """
+    arr = np.asarray(values, dtype=float).copy()
+    finite = np.isfinite(arr)
+    if not finite.any():
+        return arr, {"applied": False, "checked": 0, "max_abs": None,
+                     "reason": "нет конечных значений",
+                     "skipped": [], "conflicts": []}
+    chosen, conflicts, skipped = _categorical_constraints(field, samples, arr)
+    if not chosen:
+        return arr, {"applied": False, "checked": 0, "max_abs": None,
+                     "reason": "нет скважинных классов в узлах карты",
+                     "skipped": skipped, "conflicts": conflicts,
+                     "method": "gaussian_kernel_categorical"}
+
+    map_classes = sorted({float(c) for c in np.unique(arr[finite])})
+    sample_classes = sorted({float(c["target"]) for c in chosen})
+    classes = sorted({*map_classes, *sample_classes})
+    if abs(float(field.dx)) <= 0.0 or abs(float(field.dy)) <= 0.0:
+        return arr, {"applied": False, "checked": 0, "max_abs": None,
+                     "reason": "некорректная геометрия сетки",
+                     "skipped": skipped, "conflicts": conflicts,
+                     "method": "gaussian_kernel_categorical"}
+    sigma_x = max(float(smooth_sigma_m) / abs(float(field.dx)), 1.0e-6)
+    sigma_y = max(float(smooth_sigma_m) / abs(float(field.dy)), 1.0e-6)
+
+    # Гладкие вероятности классов. Делим на сглаженную маску, чтобы у границы
+    # данных вероятности не «проваливались» к нулю.
+    mask = finite.astype(float)
+    denom = _gaussian_filter2d(mask, sigma_y, sigma_x)
+    probs: dict[float, np.ndarray] = {}
+    for cls in classes:
+        indicator = ((arr == cls) & finite).astype(float)
+        numerator = _gaussian_filter2d(indicator, sigma_y, sigma_x)
+        probs[cls] = np.divide(numerator, denom, out=np.zeros_like(numerator),
+                               where=denom > 1.0e-12)
+
+    constraints = chosen
+    points = [(field.x0 + float(cell[1]) * field.dx,
+               field.y0 + float(cell[0]) * field.dy)
+              for cell in (c["cell"] for c in constraints)]
+    matrix = _kernel_matrix(field, points, range_m, at_nodes=True)
+    for cls in classes:
+        prior = np.asarray([probs[cls][cell[0], cell[1]]
+                            for cell in (c["cell"] for c in constraints)],
+                           dtype=float)
+        target = np.asarray([1.0 if abs(c["target"] - cls) <= 1.0e-9 else 0.0
+                             for c in constraints], dtype=float)
+        weights = _solve_kernel_weights(matrix, target - prior)
+        probs[cls] = probs[cls] + _apply_kernel_correction(
+            field, points, weights, range_m)
+
+    stack = np.stack([probs[cls] for cls in classes], axis=0)
+    stack = np.clip(stack, 0.0, 1.0)
+    total = stack.sum(axis=0)
+    total = np.where(total > 1.0e-12, total, 1.0)
+    stack = stack / total
+    index = np.argmax(stack, axis=0)
+    out = np.full_like(arr, np.nan)
+    labels = np.asarray(classes, dtype=float)
+    out[finite] = labels[index][finite]
+
+    residual_rows: list[dict] = []
+    for item in constraints:
+        iy, ix = item["cell"]
+        value = float(out[iy, ix])
+        residual_rows.append({"well": ",".join(item["wells"]),
+                              "cell": [iy, ix], "value": value,
+                              "target": item["target"],
+                              "deviation": value - item["target"]})
+    max_abs = max((abs(r["deviation"]) for r in residual_rows), default=0.0)
+    bad = [r for r in residual_rows if abs(r["deviation"]) > tolerance]
+    return out, {
+        "applied": True, "checked": len(residual_rows),
+        "pinned": len(residual_rows),
+        "max_abs": float(max_abs), "exact": not bad,
+        "conflicts": conflicts + bad, "skipped": skipped,
+        "method": "gaussian_kernel_categorical",
+        "range_m": float(range_m), "smooth_sigma_m": float(smooth_sigma_m),
+        "classes": classes,
+    }
+
+
 def well_tie_stats(values: np.ndarray, samples: list[dict] | None, *,
                    field: FieldGrid, categorical: bool = False) -> dict:
     """Отклонение карты от НЕЗАВИСИМЫХ скважинных наблюдений (не от исходной карты).
@@ -866,7 +1315,9 @@ def regularized_smooth(field: FieldGrid, *, scale_m: float = 150.0,
 # -- заполнение внутренних бланков для отрисовки -----------------------------------
 def fill_internal_blanks(field: FieldGrid, *, method: str = "harmonic",
                          max_iterations: int = 600,
-                         tolerance: float = 1.0e-8) -> tuple[FieldGrid, dict]:
+                         tolerance: float = 1.0e-8,
+                         extra_points: list[tuple[float, float]] | None = None
+                         ) -> tuple[FieldGrid, dict]:
     """Заполнить бланки ВНУТРИ выпуклого контура данных (для отрисовки).
 
     Внешняя граница области данных не расширяется: заполняются только узлы,
@@ -882,21 +1333,33 @@ def fill_internal_blanks(field: FieldGrid, *, method: str = "harmonic",
     info: dict = {"applied": False, "filled": 0, "method": method}
     if int(valid.sum()) < _MIN_RENDER_POINTS:
         return field, info
-    try:
-        from scipy.spatial import ConvexHull
-    except Exception:                           # noqa: BLE001 — scipy опционален
-        return field, info
     ys, xs = np.where(valid)
     pts = np.column_stack([field.x0 + xs * field.dx,
                            field.y0 + ys * field.dy])
-    try:
-        hull = ConvexHull(pts)
-    except Exception:                           # noqa: BLE001 — вырожденный контур
-        return field, info
+    if extra_points:
+        # Точки скважин вне исходного контура данных: включаем их в выпуклую
+        # оболочку, чтобы карта дошла до скважины плавным продолжением, а не
+        # одиночной заплатой из 4 узлов. Значения новых узлов задаёт этот же
+        # заполнитель (harmonic — без новых экстремумов, nearest — для классов).
+        extra = np.asarray([[float(px), float(py)] for px, py in extra_points
+                            if px is not None and py is not None
+                            and np.isfinite(float(px)) and np.isfinite(float(py))],
+                           dtype=float)
+        if extra.size:
+            pts = np.vstack([pts, extra])
     grid_x, grid_y = field.coordinates()
     points = np.column_stack([grid_x.ravel(), grid_y.ravel()])
-    inside = np.all(points @ hull.equations[:, :2].T + hull.equations[:, 2]
-                    <= 1.0e-6, axis=1).reshape(values.shape)
+    try:
+        from scipy.spatial import ConvexHull             # type: ignore
+        hull = ConvexHull(pts)
+        inside = np.all(points @ hull.equations[:, :2].T + hull.equations[:, 2]
+                        <= 1.0e-6, axis=1).reshape(values.shape)
+    except Exception:                               # noqa: BLE001 — fallback без scipy
+        try:
+            hull_pts = _convex_hull_points(pts)
+            inside = _points_in_convex(points, hull_pts).reshape(values.shape)
+        except Exception:                           # noqa: BLE001 — вырожденный контур
+            return field, info
     hole = inside & ~valid
     count = int(hole.sum())
     if count == 0:
@@ -909,8 +1372,30 @@ def fill_internal_blanks(field: FieldGrid, *, method: str = "harmonic",
             idx = ndimage.distance_transform_edt(
                 ~valid, return_distances=False, return_indices=True)
             out[hole] = values[idx[0][hole], idx[1][hole]]
-        except Exception:                       # noqa: BLE001
-            return field, info
+        except Exception:                       # noqa: BLE001 — fallback BFS
+            # Многоисточниковый BFS от конечных узлов: заполняем дыру ближайшим
+            # (по 4-связности) значением. Без scipy это медленнее, но карта
+            # не остаётся с разрывом.
+            from collections import deque
+            known = valid.copy()
+            queue = deque()
+            ys_k, xs_k = np.where(known)
+            for yy, xx in zip(ys_k.tolist(), xs_k.tolist()):
+                queue.append((yy, xx))
+            filled_any = False
+            while queue:
+                yy, xx = queue.popleft()
+                value = out[yy, xx]
+                for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    jj, ii = yy + dy, xx + dx
+                    if 0 <= jj < out.shape[0] and 0 <= ii < out.shape[1] \
+                            and hole[jj, ii] and not np.isfinite(out[jj, ii]):
+                        out[jj, ii] = value
+                        known[jj, ii] = True
+                        queue.append((jj, ii))
+                        filled_any = True
+            if not filled_any:
+                return field, info
         info.update({"applied": True, "filled": count})
         return FieldGrid(out, field.x0, field.y0, field.dx, field.dy), info
     # harmonic: Δu = 0 в дыре с граничными значениями данных (принцип максимума
