@@ -18,11 +18,14 @@
 """
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
 from domain.map_render import MIN_RENDER_POINTS, count_points, render_map
 
 _EXPORT_PREFIX = "map_2d_export"
+_HORIZON_EXPORT_PREFIX = "horizon_export"
 _FORMATS = {"cps_format": "cps", "ascii_format": "ascii"}
 
 
@@ -96,17 +99,38 @@ def export_steps(project: dict) -> list[dict]:
     return out
 
 
+def horizon_export_steps(project: dict) -> list[dict]:
+    """Шаги выгрузки ГОРИЗОНТОВ (``horizon_export_*``): имя горизонта → файл."""
+    out: list[dict] = []
+    for stage in (project or {}).get("pipeline") or []:
+        for step in (stage or {}).get("steps") or []:
+            fn = str((step or {}).get("function") or "")
+            if not fn.startswith(_HORIZON_EXPORT_PREFIX):
+                continue
+            name = ""
+            for obj in (step.get("objects") or {}).values():
+                if isinstance(obj, dict) and obj.get("obj_name"):
+                    name = str(obj["obj_name"])
+                    break
+            file_name = str((step.get("parameters") or {}).get("file_name") or "")
+            fmt = "cps" if fn.endswith("cps_format") else "unknown"
+            out.append({"function": fn, "name": name, "file_name": file_name,
+                        "format": fmt})
+    return out
+
+
 def native_candidates(project: dict) -> dict:
     """«Имя карты → упорядоченный список файлов выгрузки» из проектного графа.
 
     Одну и ту же карту могут выгружать НЕСКОЛЬКО шагов (например, CPS из этапа
     структур и ASCII из этапа карт). Формат ASCII («полный irap») ставится первым:
     он канонический для `domain/map_render`, но если файла нет — берётся следующий
-    существующий (порядок объявления шагов сохраняется).
+    существующий (порядок объявления шагов сохраняется). Экспорт горизонтов
+    (``horizon_export_*``) участвует как источник структурных карт модели.
     """
     ascii_files: dict[str, list[str]] = {}
     other_files: dict[str, list[str]] = {}
-    for step in export_steps(project):
+    for step in export_steps(project) + horizon_export_steps(project):
         name, file_name = str(step.get("name") or ""), str(step.get("file_name") or "")
         if not name or not file_name:
             continue
@@ -180,6 +204,216 @@ def ensure_maps(run_dir: Path, cfg, project: dict | None = None, *,
     return ensure_maps_report(run_dir, cfg, project, names=names)["present"]
 
 
+def apply_local(run_dir: Path, cfg, project: dict | None = None, *,
+                names: list[str] | None = None,
+                novalue: float | None = None,
+                blank_abs: float | None = None) -> dict:
+    """Локальная правка карт: маленькие патчи вокруг артефактов, без глобального сглаживания."""
+    spec = (cfg.get("maps.local") or {}) if cfg is not None else {}
+    if not isinstance(spec, dict) or not spec.get("enabled"):
+        return {"enabled": False,
+                "reason": "maps.local.enabled не задан — локальная правка выключена"}
+    try:
+        from domain.map_fields import read_field, write_irap
+        from domain.map_observations import build_samples
+        from domain.map_local import local_cleanup, local_cleanup_positions
+        from domain.map_render import render_map
+    except Exception as exc:                        # noqa: BLE001
+        return {"enabled": False, "reason": f"модули локальной правки недоступны: {exc}"}
+    run_dir = Path(run_dir)
+    project = project if project is not None else project_graph(cfg)
+    observations = build_samples(run_dir, project, cfg)
+    candidates = native_candidates(project)
+    sources_cfg = map_sources(cfg)
+    expected_names = [str(x) for x in (cfg.get("checks.map_files") or [])] \
+        if cfg is not None else []
+    all_names: list[str] = []
+    for item in [*(names or []), *expected_names, *sorted(candidates),
+                 *sorted(sources_cfg), *sorted(observations)]:
+        if item and item not in all_names:
+            all_names.append(item)
+    default_style = {k: v for k, v in spec.items()
+                     if k not in ("enabled", "clamp", "maps", "exact_wells",
+                                  "position_only_maps", "position_passes",
+                                  "palettes")}
+    clamp_cfg = spec.get("clamp") or {}
+    overrides = spec.get("maps") or {}
+    palettes = spec.get("palettes") or {}
+    exact_wells = {str(x) for x in (spec.get("exact_wells") or [])}
+    position_only = {str(x) for x in (spec.get("position_only_maps") or [])}
+    # Позиции скважин для карт без наблюдений (объёмные карты): объединение
+    # координат из всех имеющихся скважинных наблюдений.
+    position_list: list[dict] = []
+    seen_pos: set[tuple[float, float]] = set()
+    for item in observations.values():
+        for sample in item.get("samples") or []:
+            try:
+                x, y = float(sample["x"]), float(sample["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            key = (round(x, 2), round(y, 2))
+            if key in seen_pos:
+                continue
+            seen_pos.add(key)
+            position_list.append({"well": sample.get("well"), "x": x, "y": y})
+    maps_dir = run_dir / "maps"
+    entries: dict[str, dict] = {}
+
+    def _source_rel(name: str) -> str:
+        for rel in candidates.get(name) or []:
+            if (run_dir / rel).is_file():
+                return rel
+        rel = str(sources_cfg.get(name) or "")
+        return rel if rel and (run_dir / rel).is_file() else ""
+
+    for name in all_names:
+        obs_entry = observations.get(name) or {}
+        samples = obs_entry.get("samples") or []
+        if name in position_only:
+            if not position_list:
+                entries[name] = {"name": name, "applied": False, "skipped": True,
+                                 "reason": "нет позиций скважин для локальной правки"}
+                continue
+            style = dict(default_style)
+            override = overrides.get(name) if isinstance(overrides, dict) else None
+            if isinstance(override, dict):
+                style.update(override)
+            if style.get("enabled") is False:
+                entries[name] = {"name": name, "applied": False, "skipped": True,
+                                 "reason": "локальная правка отключена в данных"}
+                continue
+            rel = _source_rel(name)
+            if not rel:
+                entries[name] = {"name": name, "applied": False, "skipped": True,
+                                 "reason": "нет числового источника карты"}
+                continue
+            field = read_field(run_dir / rel, novalue=novalue,
+                               blank_abs=blank_abs)
+            if field is None:
+                entries[name] = {"name": name, "applied": False, "skipped": True,
+                                 "reason": f"файл {rel} не разобран как сетка",
+                                 "source": rel}
+                continue
+            bounds = style.get("clamp")
+            if bounds is None and isinstance(clamp_cfg, dict):
+                bounds = clamp_cfg.get(name)
+            if bounds is not None:
+                try:
+                    bounds = [None if bounds[0] is None else float(bounds[0]),
+                              None if bounds[1] is None else float(bounds[1])]
+                except (TypeError, IndexError, ValueError):
+                    bounds = None
+            passes = int(spec.get("position_passes", 8))
+            if isinstance(override, dict) and override.get("position_passes") is not None:
+                passes = int(override["position_passes"])
+            try:
+                cleaned, report = local_cleanup_positions(
+                    field, position_list, bounds=bounds,
+                    median_size=int(style.get("median_size", 7)),
+                    residual_sigma=float(style.get("residual_sigma", 2.0)),
+                    detect_radius_cells=int(style.get("detect_radius_cells", 3)),
+                    patch_radius_cells=int(style.get("patch_radius_cells", 3)),
+                    passes=passes)
+            except Exception as exc:                # noqa: BLE001
+                entries[name] = {"name": name, "applied": False, "skipped": True,
+                                 "reason": f"локальная правка не удалась: {exc}",
+                                 "source": rel}
+                continue
+            processed_rel = f"maps_local/{name}.txt"
+            write_irap(cleaned, run_dir / processed_rel)
+            palette = style.get("palette") or (
+                palettes.get(name) if isinstance(palettes, dict) else None) or "terrain"
+            png = render_map(run_dir / processed_rel, maps_dir / f"{name}.png",
+                             novalue=9999900.0, blank_abs=blank_abs, title=name,
+                             cmap=str(palette))
+            report["name"] = name
+            report["source"] = rel
+            report["kind"] = "continuous"
+            report["processed_file"] = processed_rel
+            report["png"] = f"{name}.png" if png is not None else None
+            entries[name] = report
+            continue
+        if not samples:
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": "нет независимых скважинных наблюдений"}
+            continue
+        if str(obs_entry.get("kind") or "") == "categorical":
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": "категориальная карта локальной медианой не правится"}
+            continue
+        style = dict(default_style)
+        override = overrides.get(name) if isinstance(overrides, dict) else None
+        if isinstance(override, dict):
+            style.update(override)
+        if style.get("enabled") is False:
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": "локальная правка отключена в данных"}
+            continue
+        rel = _source_rel(name)
+        if not rel:
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": "нет числового источника карты"}
+            continue
+        field = read_field(run_dir / rel, novalue=novalue, blank_abs=blank_abs)
+        if field is None:
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": f"файл {rel} не разобран как сетка",
+                             "source": rel}
+            continue
+        bounds = style.get("clamp")
+        if bounds is None and isinstance(clamp_cfg, dict):
+            bounds = clamp_cfg.get(name)
+        if bounds is not None:
+            try:
+                bounds = [None if bounds[0] is None else float(bounds[0]),
+                          None if bounds[1] is None else float(bounds[1])]
+            except (TypeError, IndexError, ValueError):
+                bounds = None
+        try:
+            cleaned, report = local_cleanup(
+                field, samples, bounds=bounds,
+                median_size=int(style.get("median_size", 7)),
+                residual_sigma=float(style.get("residual_sigma", 2.0)),
+                detect_radius_cells=int(style.get("detect_radius_cells", 3)),
+                patch_radius_cells=int(style.get("patch_radius_cells", 3)),
+                exact=name in exact_wells)
+        except Exception as exc:                    # noqa: BLE001
+            entries[name] = {"name": name, "applied": False, "skipped": True,
+                             "reason": f"локальная правка не удалась: {exc}",
+                             "source": rel}
+            continue
+        processed_rel = f"maps_local/{name}.txt"
+        write_irap(cleaned, run_dir / processed_rel)
+        palette = style.get("palette") or (
+            palettes.get(name) if isinstance(palettes, dict) else None) or "terrain"
+        png = render_map(run_dir / processed_rel, maps_dir / f"{name}.png",
+                         novalue=9999900.0, blank_abs=blank_abs, title=name,
+                         cmap=str(palette))
+        report["name"] = name
+        report["source"] = rel
+        report["kind"] = "continuous"
+        report["processed_file"] = processed_rel
+        report["png"] = f"{name}.png" if png is not None else None
+        entries[name] = report
+
+    payload = {"enabled": True, "version": 1,
+               "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "run_dir": str(run_dir), "method": "local_median_patch",
+               "maps": entries,
+               "observations": {
+                   name: {"kind": item.get("kind"),
+                          "samples": len(item.get("samples") or []),
+                          "reason": item.get("reason")}
+                   for name, item in observations.items()}}
+    try:
+        (run_dir / "maps_local.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8")
+    except OSError:
+        pass
+    return payload
+
+
 def ensure_maps_report(run_dir: Path, cfg, project: dict | None = None, *,
                        names: list[str] | None = None) -> dict:
     """Полный контур карт: нативные выгрузки, затем фолбэк по `checks.map_sources`.
@@ -233,11 +467,18 @@ def ensure_maps_report(run_dir: Path, cfg, project: dict | None = None, *,
     produced = sorted({*native_done, *fallback_done})
     present = (sorted(p.stem for p in maps_dir.glob("*.png"))
                if maps_dir.is_dir() else [])
+    local = {}
+    try:
+        local = apply_local(run_dir, cfg, project, names=want,
+                            novalue=novalue, blank_abs=blank_abs)
+    except Exception as exc:                        # noqa: BLE001 — карты не роняем
+        local = {"enabled": False, "error": str(exc)}
     return {"produced": produced, "present": present,
             "native": sorted(native_done), "fallback": sorted(fallback_done),
             "missing": sorted(missing), "empty": sorted(empty),
             "errors": sorted(errors),
-            "sources": native_sources(project), "expected": want}
+            "sources": native_sources(project), "expected": want,
+            "local": local}
 
 
 def novalue_from_project(project: dict) -> float | None:

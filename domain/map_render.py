@@ -152,7 +152,7 @@ def count_points(source: Path, *, novalue: float | None = None,
 
 def render_map(source: Path, out_png: Path, *, novalue: float | None = None,
                blank_abs: float | None = None, title: str = "",
-               levels: int = 12) -> Path | None:
+               levels: int = 12, cmap: str = "terrain") -> Path | None:
     """Отрисовать карту с изолиниями → PNG. None — если нет данных/библиотек."""
     if not available():
         return None
@@ -164,8 +164,23 @@ def render_map(source: Path, out_png: Path, *, novalue: float | None = None,
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(9, 6), dpi=120)
     try:
-        cf = ax.tricontourf(xs, ys, zs, levels=levels, cmap="terrain")
-        ax.tricontour(xs, ys, zs, levels=levels, colors="black", linewidths=0.5)
+        # Одна триангуляция на заливку и линии (Delaunay не считается дважды).
+        from matplotlib.tri import Triangulation
+        tri = Triangulation(xs, ys)
+        zarr = np.asarray(zs, dtype=float)
+        if zarr.size:
+            vmin = float(np.nanmin(zarr))
+            vmax = float(np.nanmax(zarr))
+            if np.isfinite(vmin) and np.isfinite(vmax) and vmax > vmin:
+                # Явные уровни от min до max с небольшим запасом: значения,
+                # попавшие точно на верхнюю/нижнюю границу (например, SWAT=1.0
+                # после обрезки), иначе остаются незалитыми — белые «дыры».
+                span = vmax - vmin
+                pad = max(span * 1.0e-6, 1.0e-9)
+                levels = np.linspace(vmin - pad, vmax + pad,
+                                      max(int(levels), 2) + 1)
+        cf = ax.tricontourf(tri, zs, levels=levels, cmap=cmap)
+        ax.tricontour(tri, zs, levels=levels, colors="black", linewidths=0.5)
         fig.colorbar(cf, ax=ax, shrink=0.85)
         ax.set_title(title or out_png.stem)
         ax.set_aspect("equal", adjustable="box")

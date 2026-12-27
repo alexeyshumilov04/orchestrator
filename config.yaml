@@ -203,6 +203,47 @@ ensemble:
   metrics: ["STOIIP", "PORO"]
   rollup: "best"
 
+# --- ЛОКАЛЬНАЯ ПРАВКА КАРТ (только PNG; модель не меняется) -------------------
+# Карта-основа остаётся исходной. Меняются только маленькие патчи вокруг
+# скважин, где есть резкий локальный выброс относительно медианного фона
+# (см. docs/19_ЛОКАЛЬНАЯ_ПРАВКА_КАРТ.md). Глобального сглаживания нет.
+# exact_wells: для этих карт после зачистки выполняется точная билинейная
+# привязка к скважинам; для остальных невязки честно остаются в отчёте.
+maps:
+  local:
+    enabled: true
+    median_size: 7             # окно медианного фона, узлов
+    residual_sigma: 2.0        # порог локального выброса (в робастных СКО)
+    detect_radius_cells: 3     # поиск выброса вокруг скважины, узлов
+    patch_radius_cells: 3      # радиус заменяемого патча, узлов
+    exact_wells: []            # можно указать карты для точной привязки; по умолчанию выключено
+    # Карты без независимых скважинных наблюдений, но с понятными позициями
+    # скважин: локальная зачистка по координатам скважин (несколько проходов).
+    position_only_maps: ["HCPV", "PoreVolume", "NetVolume", "STOIIP"]
+    position_passes: 8
+    clamp:
+      PORO: [0.0, 1.0]
+      PERM: [0.0, null]
+      SWAT: [0.0, 1.0]
+      SO: [0.0, 1.0]           # отрицательные SO обрезаются до 0
+      Tl_thick: [0.0, null]
+      HCPV: [0.0, null]
+      PoreVolume: [0.0, null]
+      NetVolume: [0.0, null]
+      STOIIP: [0.0, null]
+    palettes:                  # палитра PNG по имени карты (по умолчанию terrain)
+      # «terrain» имеет почти белый верх; на SWAT значения у 1.0 читались как
+      # пустые белые области. viridis не содержит белого на концах шкалы.
+      SWAT: "viridis"
+    maps:
+      # Для PERM патч чуть шире: так убираются оставшиеся локальные экстремумы.
+      PERM: {patch_radius_cells: 4}
+      # Объёмные карты: без наблюдений, но по позициям скважин; патч 4 и порог 2.5σ.
+      HCPV: {patch_radius_cells: 4, residual_sigma: 2.5}
+      PoreVolume: {patch_radius_cells: 4, residual_sigma: 2.5}
+      NetVolume: {patch_radius_cells: 4, residual_sigma: 2.5}
+      STOIIP: {patch_radius_cells: 4, residual_sigma: 2.5}
+
 # --- tNavigator: КОНСОЛЬНЫЙ tNavigator-con.exe (путь из «Путь до тнав и пароль.txt»)
 tnavigator:
   install_dir: "C:/Users/Alexey/AppData/Local/Programs/tNavigator/26.3"
