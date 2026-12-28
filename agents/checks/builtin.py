@@ -725,6 +725,66 @@ def check_maps_files(ev: dict, ctx: dict) -> Finding | None:
                evidence={"expected": expected, "actual": sorted(actual)})
 
 
+def check_maps_bullseye(ev: dict, ctx: dict) -> Finding | None:
+    """Локальные экстремумы у скважин на картах свойств (checks.map_bullseye)."""
+    report = ev.get("map_quality")
+    if not isinstance(report, dict) or report.get("enabled") is False:
+        return None
+    maps = report.get("maps") if isinstance(report.get("maps"), dict) else {}
+    if not maps:
+        return _unverified("maps.bullseye", "major", "Карты свойств без «бычьих глаз»",
+                           "метрика карт не рассчитана",
+                           evidence={"report": report})
+    checked = {name: item for name, item in maps.items()
+               if isinstance(item, dict) and item.get("checked")}
+    if not checked:
+        return _unverified("maps.bullseye", "major", "Карты свойств без «бычьих глаз»",
+                           "нет числовых карт для проверки",
+                           evidence={"maps": sorted(maps)})
+    failed = {name: item for name, item in checked.items()
+              if item.get("verdict") == "failed"}
+    failed_spikes = {name: item for name, item in checked.items()
+                     if item.get("spike_verdict") == "failed"}
+    if failed or failed_spikes:
+        parts = []
+        if failed:
+            parts.append("локальные экстремумы у скважин — " + "; ".join(
+                f"{name}: {item.get('bullseyes', '?')} из {item.get('checked', '?')}"
+                for name, item in sorted(failed.items())))
+        if failed_spikes:
+            parts.append("точечные выбросы — " + "; ".join(
+                f"{name}: {item.get('spikes', '?')}"
+                for name, item in sorted(failed_spikes.items())))
+        return _mk("maps.bullseye", "major", False,
+                   "Карты свойств без «бычьих глаз» и точечных выбросов",
+                   message="; ".join(parts),
+                   remediation="проверьте интерполяцию (nugget/вариограмма), "
+                               "картографический фильтр одиночных ячеек и привязку к скважинам",
+                   evidence={"failed": {name: {
+                       "bullseyes": item.get("bullseyes"),
+                       "checked": item.get("checked"),
+                       "share": item.get("share"),
+                       "threshold": item.get("threshold"),
+                       "worst": item.get("worst")}
+                       for name, item in sorted(failed.items())},
+                       "failed_spikes": {name: {
+                           "spikes": item.get("spikes"),
+                           "threshold": item.get("spike_threshold"),
+                           "worst": item.get("spike_worst")}
+                           for name, item in sorted(failed_spikes.items())}})
+    return _mk("maps.bullseye", "major", True,
+               "Карты свойств без «бычьих глаз» и точечных выбросов",
+               message=f"проверено карт: {len(checked)}; локальных экстремумов у "
+                       "скважин и точечных выбросов не найдено",
+               evidence={"checked": {name: {
+                   "bullseyes": item.get("bullseyes"),
+                   "spikes": item.get("spikes"),
+                   "checked": item.get("checked"),
+                   "share": item.get("share"),
+                   "threshold": item.get("threshold")}
+                   for name, item in sorted(checked.items())}})
+
+
 # -- G-FACIES: фации (SIS) ---------------------------------------------------------
 def check_facies_policy(ev: dict, ctx: dict) -> Finding | None:
     """Политика фаций: число классов > 0 и метод из разрешённого набора (данные).
@@ -866,6 +926,11 @@ BUILTIN_CHECKS: list[CheckSpec] = [
     CheckSpec("maps.files", "G-MAPS", "major",
               "Карты прогона (PNG с изолиниями)", check_maps_files,
               "стадия «10. Экспорт карт»: create_screenshot или фолбэк map_render",
+              runtime=True),
+    CheckSpec("maps.bullseye", "G-MAPS", "major",
+              "Карты свойств без «бычьих глаз» и точечных выбросов",
+              check_maps_bullseye,
+              "проверьте интерполяцию: nugget_effect, вариограмму, фильтр одиночных ячеек",
               runtime=True),
     CheckSpec("facies.policy", "G-FACIES", "major",
               "Политика фаций (SIS)", check_facies_policy,

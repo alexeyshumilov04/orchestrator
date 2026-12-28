@@ -204,6 +204,87 @@ def ensure_maps(run_dir: Path, cfg, project: dict | None = None, *,
     return ensure_maps_report(run_dir, cfg, project, names=names)["present"]
 
 
+def apply_filter(run_dir: Path, cfg, project: dict | None = None, *,
+                 names: list[str] | None = None,
+                 novalue: float | None = None,
+                 blank_abs: float | None = None) -> dict:
+    """Картографический медианный фильтр (по умолчанию 3×3) по числовым картам.
+
+    Это не глобальное сглаживание: меняется только локальное окно, маска и
+    геометрия сохраняются. Обработанные сетки пишутся в ``maps_filtered`` и
+    используются как итоговые PNG и как источник для проверки ``maps.bullseye``.
+    """
+    spec = (cfg.get("maps.filter") or {}) if cfg is not None else {}
+    if not isinstance(spec, dict) or not spec.get("enabled"):
+        return {"enabled": False,
+                "reason": "maps.filter.enabled не задан — картографический фильтр выключен"}
+    try:
+        from domain.map_fields import read_field, write_irap
+        from domain.map_filter import median_filter_field
+        from domain.map_render import render_map
+    except Exception as exc:                            # noqa: BLE001
+        return {"enabled": False, "reason": f"модули фильтра недоступны: {exc}"}
+    run_dir = Path(run_dir)
+    project = project if project is not None else project_graph(cfg)
+    candidates = native_candidates(project or {})
+    sources = map_sources(cfg)
+    wanted = [str(x) for x in (names if names is not None else spec.get("maps") or [])
+              if str(x)]
+    if not wanted:
+        return {"enabled": True, "maps": {},
+                "reason": "maps.filter.maps не задан — обрабатывать нечего"}
+    out_dir = run_dir / str(spec.get("dir") or "maps_filtered")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    palettes = dict((spec.get("palettes") or {}) if isinstance(spec.get("palettes"), dict) else {})
+    local_palettes = (((cfg.get("maps.local") or {}) if cfg is not None else {})
+                      .get("palettes") or {})
+    entries: dict[str, dict] = {}
+    for name in wanted:
+        rel = next((f for f in (candidates.get(name) or [])
+                    if (run_dir / f).is_file()), "")
+        if not rel:
+            fallback = str((sources or {}).get(name) or "")
+            rel = fallback if fallback and (run_dir / fallback).is_file() else ""
+        if not rel:
+            entries[name] = {"applied": False, "reason": "нет числового источника карты"}
+            continue
+        field = read_field(run_dir / rel, novalue=novalue, blank_abs=blank_abs)
+        if field is None:
+            entries[name] = {"applied": False, "source": rel,
+                             "reason": "файл не разобран как сетка"}
+            continue
+        filtered = median_filter_field(
+            field, size=int(spec.get("median_size", 3)))
+        processed_rel = f"{out_dir.name}/{name}.txt"
+        write_irap(filtered, run_dir / processed_rel)
+        palette = (palettes.get(name) or local_palettes.get(name) or "terrain")
+        png = render_map(run_dir / processed_rel, run_dir / "maps" / f"{name}.png",
+                         novalue=9999900.0, blank_abs=blank_abs, title=name,
+                         cmap=str(palette))
+        before = field.values
+        after = filtered.values
+        finite = (before == before) & (after == after)
+        changed = int(((before != after) & finite).sum())
+        entries[name] = {
+            "applied": True, "method": "median_window",
+            "median_size": max(int(spec.get("median_size", 3)), 3),
+            "source": rel, "processed_file": processed_rel,
+            "png": f"{name}.png" if png is not None else None,
+            "palette": str(palette), "changed_cells": changed,
+        }
+    payload = {"enabled": True, "version": 1,
+               "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "run_dir": str(run_dir), "method": "median_window",
+               "maps": entries}
+    try:
+        (run_dir / "maps_filter.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8")
+    except OSError:
+        pass
+    return payload
+
+
 def apply_local(run_dir: Path, cfg, project: dict | None = None, *,
                 names: list[str] | None = None,
                 novalue: float | None = None,
@@ -467,6 +548,12 @@ def ensure_maps_report(run_dir: Path, cfg, project: dict | None = None, *,
     produced = sorted({*native_done, *fallback_done})
     present = (sorted(p.stem for p in maps_dir.glob("*.png"))
                if maps_dir.is_dir() else [])
+    filtered = {}
+    try:
+        filtered = apply_filter(run_dir, cfg, project, novalue=novalue,
+                                blank_abs=blank_abs)
+    except Exception as exc:                        # noqa: BLE001 — карты не роняем
+        filtered = {"enabled": False, "error": str(exc)}
     local = {}
     try:
         local = apply_local(run_dir, cfg, project, names=want,
@@ -478,7 +565,7 @@ def ensure_maps_report(run_dir: Path, cfg, project: dict | None = None, *,
             "missing": sorted(missing), "empty": sorted(empty),
             "errors": sorted(errors),
             "sources": native_sources(project), "expected": want,
-            "local": local}
+            "filter": filtered, "local": local}
 
 
 def novalue_from_project(project: dict) -> float | None:

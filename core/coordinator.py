@@ -2030,10 +2030,20 @@ class Coordinator:
 
         # C: ансамбль — ветки в пер-прогонной зоне (task-18/A), метрика запасов, отбор
         phase("ensemble", f"ветвей: {ensemble_size or 'из проекта'}")
+        # Политики этапов (сетка/фации/петрофизика/насыщение) должны действовать и в
+        # ветвях: иначе ветка молча возвращается к чужим параметрам шаблона, хотя
+        # базовый прогон построен по политике проекта.
+        policy_patches: dict[str, dict] = {}
+        for _key in ("grid_policy", "facies_policy", "petro_policy", "sat_policy"):
+            _pol = ((staged or {}).get(_key) or {}) if isinstance(staged, dict) else {}
+            for _fn, _pv in ((_pol or {}).get("parameters") or {}).items():
+                if isinstance(_pv, dict):
+                    policy_patches.setdefault(str(_fn), {}).update(_pv)
         ensemble = self._build_ensemble(field, nodes, rule_map, builder, wf_name,
                                         execute, ensemble_size, on_log, on_phase=on_phase,
                                         run_key=run_key,
-                                        available=(staged or {}).get("available_objects") or [])
+                                        available=(staged or {}).get("available_objects") or [],
+                                        policy_patches=policy_patches)
 
         # F-29/task-17: МОДЕЛЬ ДОЛЖНА ОСТАВАТЬСЯ НА ДИСКЕ. Проект `<поле>.snp` и
         # рабочий каталог `<поле>.snf` создаются внутри каталога прогона; если прогон
@@ -2205,7 +2215,8 @@ class Coordinator:
 
     def _build_ensemble(self, field, nodes, rule_map, builder, wf_name,
                         execute: bool, ensemble_size: int, on_log,
-                        on_phase=None, available=None, run_key: str = "") -> dict:
+                        on_phase=None, available=None, run_key: str = "",
+                        policy_patches: dict | None = None) -> dict:
         """Собрать ветки ансамбля (воркфлоу + проект + метрика из данных).
 
         `available` — объекты, ПОДТВЕРЖДЁННЫЕ свидетельством базового прогона
@@ -2255,6 +2266,13 @@ class Coordinator:
         for i, v in enumerate(variants, start=1):
             vid = str(v.get("id", f"S{i:03d}"))
             vparams = v.get("parameters", {}) or {}
+            # Базовый патч политики действует во всех ветвях; вариация может
+            # переопределить отдельный параметр той же функции.
+            effective = {str(fn): dict(pv) for fn, pv in
+                         (policy_patches or {}).items() if isinstance(pv, dict)}
+            for _fn, _pv in vparams.items():
+                if isinstance(_pv, dict):
+                    effective.setdefault(str(_fn), {}).update(_pv)
             # F-24: вариация обязана адресовать ФУНКЦИЮ, существующую в пайплайне,
             # иначе её патч ни к чему не применяется и ветвь становится копией
             # базовой (скрытый дубликат). Проверка — по данным, без списков в коде.
@@ -2304,7 +2322,7 @@ class Coordinator:
                             on_log(f"ветка {vid}: шаг {fg.function} пропущен — "
                                    f"сигнатура не подтверждена пробой (правило 8)")
                         continue
-                    vfg = self._variant_gene(fg, rule, vparams)
+                    vfg = self._variant_gene(fg, rule, effective)
                     block, index = builder.render_block(rule, vfg, index)
                     blocks.append(block)
             vwf = vdir / f"{wf_name}.py"
@@ -2329,7 +2347,7 @@ class Coordinator:
                 self._stage_data(vdir, field)
                 # Кэш по ключу вариации: полный проект (`.snp` + `.snf`) переиспользуем,
                 # а не пересобираем — это и сохранность моделей, и экономия времени.
-                cached = self._branch_cache_key(cache_root, vid, vparams) \
+                cached = self._branch_cache_key(cache_root, vid, effective) \
                     if cache_enabled else ""
                 reused = False
                 if cached:
@@ -2385,7 +2403,7 @@ class Coordinator:
                         if callable(on_log):
                             on_log(f"ветка {vid}: ошибка — {exc}")
                 if ok and cache_enabled:
-                    self._branch_cache_put(cache_root, vid, vparams, vdir, field, on_log)
+                    self._branch_cache_put(cache_root, vid, effective, vdir, field, on_log)
                 if ok:
                     geom_warn = check_grid_geometry(geom)
                     if geom_warn:

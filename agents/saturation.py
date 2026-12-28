@@ -105,7 +105,8 @@ class SaturationAgent(BaseAgent):
                 "variogram": cubes.get("variogram") or {},
                 "expect": cubes.get("expect") or {},
                 "unknown": unknown, "reason": reason,
-                "parameters": {}}
+                "method": cubes.get("method") or "",
+                "parameters": cubes.get("parameters") or {}}
 
     # -- кубы насыщения: Sw из ГИС, So производным — из ДАННЫХ --------------------
     def _saturation_cubes(self, project: dict) -> dict:
@@ -132,6 +133,16 @@ class SaturationAgent(BaseAgent):
             "nugget_effect": self._num(vg.get("nugget_effect"), 0.0),
             "sill": self._num(vg.get("sill"), 0.0),
         }
+        for _key in ("range_normal", "range_vertical"):
+            if vg.get(_key) is not None:
+                variogram[_key] = self._num(vg.get(_key), 0.0)
+        if str(vg.get("variogram_type") or ""):
+            variogram["variogram_type"] = str(vg.get("variogram_type"))
+        method = str(sat.get("method") or "").strip().lower()
+        from domain.interpolation_policy import build_property_patch
+        patch, patch_unknown = build_property_patch(
+            project.get("property_interpolation"), method=method, variogram=variogram)
+        unknown.extend(patch_unknown)
 
         rule = dict(sat.get("so_from_swat") or {})
         so_from = {}
@@ -177,7 +188,8 @@ class SaturationAgent(BaseAgent):
                        f"от {so_from.get('source_cube') or '—'} "
                        f"({so_from.get('knowledge_status') or 'статус не указан'})")
         return {"cubes": cubes, "so_from_swat": so_from, "variogram": variogram,
-                "expect": expect, "reason": reason, "unknown": unknown}
+                "method": method, "parameters": patch, "expect": expect,
+                "reason": reason, "unknown": unknown}
 
     # -- J(Sw) и концевые точки по SCAL: вызов domain/saturation_model.py ---------
     def _scal_model(self, project: dict) -> dict:

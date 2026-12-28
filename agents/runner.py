@@ -212,6 +212,8 @@ class StageRunner:
                     project_dir = Path(str(project_path() or "")).parent
                 except Exception:                       # noqa: BLE001 — папка не критична
                     project_dir = None
+            if execute:
+                self._clear_stale_exports(project_dir or run_dir, graph, log)
             self._ensure_export_dirs(project_dir or run_dir, log)
         try:
             qaqc_meta = None
@@ -521,6 +523,7 @@ class StageRunner:
             "grid_policy": grid_dec,
             "facies_policy": facies_dec,
             "petro_policy": petro_dec,
+            "sat_policy": sat_dec,
             "qaqc": qaqc_block,
             # Значения модели, снятые с ОТКРЫТОГО проекта до закрытия (F-21):
             # доступны даже при деградировавшей отдельной стадии.
@@ -543,6 +546,49 @@ class StageRunner:
         return stages_summary
 
     # -- каталоги выгрузок в папке проекта ---------------------------------------------
+    def _clear_stale_exports(self, project_dir: Path | str | None, graph: dict,
+                             log=None) -> list[str]:
+        """Удалить прошлые файлы объявленных выгрузок перед реальным прогоном.
+
+        tNavigator не перезаписывает существующий файл карты и при этом сообщает
+        шаг выполненным: без очистки на диск остаётся старая карта, а PNG/QA
+        выглядят как результат нового прогона. Удаляются ТОЛЬКО пути, объявленные
+        в шагах проектного графа (`file_name` выгрузок).
+        """
+        try:
+            from domain.qc.maps import export_steps, horizon_export_steps, native_candidates
+        except Exception:                               # noqa: BLE001
+            return []
+        if not project_dir:
+            return []
+        base = Path(project_dir)
+        if not base.is_dir():
+            return []
+        removed: list[str] = []
+        rels = {str((step or {}).get("file_name") or "")
+                for step in [*export_steps(graph or {}), *horizon_export_steps(graph or {})]}
+        for rel in sorted(r for r in rels if r):
+            path = base / rel
+            try:
+                if path.is_file():
+                    path.unlink()
+                    removed.append(rel)
+            except OSError:
+                continue
+        names = {str(n) for n in (native_candidates(graph or {}) or {})}
+        names |= {str(n) for n in (self.cfg.get("checks.map_files") or [])}
+        for name in sorted(n for n in names if n):
+            path = base / "maps" / f"{name}.png"
+            try:
+                if path.is_file():
+                    path.unlink()
+                    removed.append(f"maps/{name}.png")
+            except OSError:
+                continue
+        if removed and callable(log):
+            log(f"удалены прошлые выгрузки карт: {len(removed)} файл(ов)")
+        return removed
+
     def _ensure_export_dirs(self, project_dir: Path | str | None, log=None) -> list[str]:
         """Создать каталоги выгрузок в папке проекта (имена — данные `workflow.export_dirs`).
 
@@ -732,6 +778,13 @@ class StageRunner:
                     ev["map_files"] = ([{"name": p.stem, "file": p.name}
                                         for p in sorted(maps_dir.glob("*.png"))]
                                        if maps_dir.is_dir() else [])
+                    try:
+                        from domain.qc.map_quality import evaluate_run_maps
+                        quality = evaluate_run_maps(Path(run_dir), self.cfg, graph)
+                        if isinstance(quality, dict) and quality:
+                            ev["map_quality"] = quality
+                    except Exception:                   # noqa: BLE001 — метрика опциональна
+                        pass
                 elif kind in ("grid_properties", "property_stats", "blocked_wells") \
                         and probes is not None:
                     # Свидетельства РЕЗУЛЬТАТА (F-19): список свойств сетки, их

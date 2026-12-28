@@ -146,7 +146,8 @@ def test_bounds_so() -> None:
 def test_data() -> None:
     cfg = load_config()
     spec = cfg.get("maps.local") or {}
-    check("данные: maps.local.enabled задан", bool(spec.get("enabled")))
+    check("данные: maps.local.enabled задан и штатно выключен (диагностический режим)",
+          spec.get("enabled") is False)
     clamp = spec.get("clamp") or {}
     check("данные: SO ограничена [0, 1]", clamp.get("SO") == [0.0, 1.0],
           str(clamp.get("SO")))

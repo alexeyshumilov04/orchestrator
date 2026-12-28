@@ -104,6 +104,11 @@ class PetrophysicsAgent(BaseAgent):
             "nugget_effect": self._num(vg.get("nugget_effect"), 0.0),
             "sill": self._num(vg.get("sill"), 0.0),
         }
+        for _key in ("range_normal", "range_vertical"):
+            if vg.get(_key) is not None:
+                variogram[_key] = self._num(vg.get(_key), 0.0)
+        if str(vg.get("variogram_type") or ""):
+            variogram["variogram_type"] = str(vg.get("variogram_type"))
         allowed = self.allowed_methods()
         method_ok = None                      # None = не проверено (нет данных политики)
         if method and allowed:
@@ -125,6 +130,10 @@ class PetrophysicsAgent(BaseAgent):
 
         zone = self._zone_decision(petro)
         permeability_fit = self._permeability_fit(petro)
+        from domain.interpolation_policy import build_property_patch
+        patch, patch_unknown = build_property_patch(
+            project.get("property_interpolation"), method=method, variogram=variogram)
+        unknown.extend(patch_unknown)
         enabled = bool(cubes)
         if enabled:
             names = ", ".join(f"{c.get('log')}→{c.get('blocked')}→{c.get('cube')}"
@@ -142,7 +151,7 @@ class PetrophysicsAgent(BaseAgent):
                 "cubes": cubes, "variogram": variogram, "ranges": ranges,
                 "zone": zone, "unknown": unknown, "reason": reason,
                 "permeability_fit": permeability_fit,
-                "parameters": {}}
+                "parameters": patch}
 
     # -- связь k = f(φ) по керну: вызов domain/petrophysics_fit.py -----------------
     def _permeability_fit(self, petro: dict) -> dict:

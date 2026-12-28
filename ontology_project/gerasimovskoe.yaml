@@ -79,13 +79,35 @@ geostat:
   n_facies: 3
   facies_method: "sis"     # метод фациального моделирования (политика агента G-FACIES)
 
+# --- ИНТЕРПОЛЯЦИЯ НЕПРЕРЫВНЫХ СВОЙСТВ ПО ГИС --------------------------------
+# Единый маппинг «аргумент шаблона tNavigator → источник значения» для PORO/PERM/
+# SWAT. Без него агенты не могут передать в вызов метода/вариограмму, и tNavigator
+# берёт чужие параметры обучения из шаблона (в т.ч. nugget_effect=0 — «бычьи глаза»).
+# Значения — ДАННЫЕ: аргументы шаблона и имена источников живут только здесь.
+property_interpolation:
+  function: "grid_property_interpolate_by_wells_log_3d"
+  interpolators: ["kriging", "sgs", "grfs"]
+  patch_codes:
+    interpolator_type: "method"
+    variogram_type: "variogram_type"
+    sill: "sill"
+    nugget_effect: "nugget_effect"
+    range_main: "range_main"
+    range_normal: "range_normal"
+    range_vertical: "range_vertical"
+
 # --- ПЕТРОФИЗИКА: кубы пористости/проницаемости из ГИС (не константа) ----------
 # АГЕНТ ПЕТРОФИЗИКИ (AG_PETROPHYSICS) читает метод интерполяции, вариограмму и
 # карту «мнемоника LAS → blocked well → куб сетки». Кубы PORO/PERM строятся
 # ИНТЕРПОЛЯЦИЕЙ отбивок скважин (RIGIS/*.las), а не константой, и видны в проекте.
 petrophysics:
-  method: "kriging"                 # метод интерполяции (политика агента)
-  variogram: {range_main: 3500.0, nugget_effect: 0.15, sill: 1.0}
+  method: "sgs"                     # стохастическая симуляция сохраняет текстуру/дисперсию
+  # Вертикальный радиус — порядка мощности слоя (средний шаг сетки по Z ≈ 8.7 м).
+  # а не доля от горизонтального: для слоистого разреза это принципиально.
+  # Nugget 0.7 — оценка ошибки апскейлинга/измерений: не подсаживать карту точно
+  # на каждую скважину и не создавать локальные купола. Требует уточнения по керну.
+  variogram: {range_main: 3500.0, range_normal: 3500.0, range_vertical: 10.0,
+              nugget_effect: 0.7, sill: 1.0, variogram_type: "exponential"}
   cubes:                            # мнемоника LAS → blocked well → куб сетки
     # ИСПРАВЛЕНО ПО ФАКТУ (раунд 79): в исходных LAS поля
     # (data/Герасимовское/Source/RIGIS/*.las) фактически есть кривые
@@ -161,8 +183,10 @@ petrophysics:
 # не выдумываем), а отсечение значений вне [0, 1] выполняет QA/QC-проверка
 # `sat.so_range` по статистике куба (пороги — `thresholds.so`).
 saturation:
-  method: "kriging"                  # метод интерполяции кривой Swat на сетку
-  variogram: {range_main: 3500.0, nugget_effect: 0.15, sill: 1.0}
+  method: "sgs"                      # SGS сохраняет геологическую неоднородность Sw
+  # Вертикальный радиус и nugget — по тем же правилам, что у петрофизики.
+  variogram: {range_main: 3500.0, range_normal: 3500.0, range_vertical: 10.0,
+              nugget_effect: 0.7, sill: 1.0, variogram_type: "exponential"}
   cubes:                             # мнемоника LAS → blocked well → куб сетки
     - {log: "SW", blocked: "Swat", cube: "SWAT"}   # водонасыщенность (доли)
   # БЛАНКИ: те же null-маркеры, что у петрофизики (−999.25 и родственные);
@@ -376,6 +400,20 @@ pipeline:
           residual_idw: {obj_name: "Residual_U1_bot", obj_type: "WellAttribute"}
         replace:
           'name = "Сейсмика C1tl"': 'name = "Подошва Ю1 (тренд от кровли + residual IDW)"'
+      # ГЕОЛОГИЧЕСКОЕ СГЛАЖИВАНИЕ ИТОГОВЫХ ГОРИЗОНТОВ (ДАННЫЕ шага): residual IDW
+      # точен в скважинах, поэтому на разности кровля−подошва остаются локальные
+      # «куполки» толщины, которые затем наследуют HCPV/PoreVolume/STOIIP. Радиус
+      # 500 м подтверждён пробой: число «глаз» толщины 12 → 0 (54 скважины).
+      - function: horizon_smooth
+        parameters: {radius: 500.0}
+        objects:
+          input_horizon: {obj_name: "U1_top", obj_type: "Horizon"}
+          output_horizon: {obj_name: "U1_top", obj_type: "Horizon"}
+      - function: horizon_smooth
+        parameters: {radius: 500.0}
+        objects:
+          input_horizon: {obj_name: "U1_bot", obj_type: "Horizon"}
+          output_horizon: {obj_name: "U1_bot", obj_type: "Horizon"}
       # --- ЭКСПОРТ СТРУКТУРЫ (триады E5 из машинного эталона v26.1) --------------
       # Вызовы и аргументы — ДОСЛОВНО из reference_workflow.py:
       #   * horizon_export_cps_format — стр. 195/593/650/1048/1105;
@@ -628,21 +666,40 @@ pipeline:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Poro", obj_type: "BlockedWells"}
           result_grid_property: {obj_name: "PORO", obj_type: "Grid3dProperty"}
+        # Повторный проход/ветка не должны оставлять старые значения свойства —
+        # SGS заново заполняет весь куб (параметры — ДАННЫЕ шага).
+        parameters: {clear_values: true, keep_source_values: false}
         replace:
           'use_zone=True': 'use_zone=False'
           'zone=1,': 'zone=None,'
           'zone=4,': 'zone=None,'
           'current_facies=None,': 'current_facies=0,'
+      # Физическая граница пористости: волюметрия требует [0, 1], а кригинг может
+      # дать отрицательные ячейки. Формула max/min подтверждена пробой на 26.3.
+      - function: grid_property_calculator
+        parameters: {formula: "max(0,min(1,PORO))"}
+        objects:
+          mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
+          result_grid_property: {obj_name: "PORO", obj_type: "Grid3dProperty"}
+          user_cut_for_filter: {obj_name: "", obj_type: "Grid3dProperty"}
       - function: grid_property_interpolate_by_wells_log_3d
         objects:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Perm", obj_type: "BlockedWells"}
           result_grid_property: {obj_name: "PERM", obj_type: "Grid3dProperty"}
+        parameters: {clear_values: true, keep_source_values: false}
         replace:
           'use_zone=True': 'use_zone=False'
           'zone=1,': 'zone=None,'
           'zone=4,': 'zone=None,'
           'current_facies=None,': 'current_facies=0,'
+      # Физическая граница проницаемости (нижняя — неотрицательность).
+      - function: grid_property_calculator
+        parameters: {formula: "max(0,min(5000,PERM))"}
+        objects:
+          mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
+          result_grid_property: {obj_name: "PERM", obj_type: "Grid3dProperty"}
+          user_cut_for_filter: {obj_name: "", obj_type: "Grid3dProperty"}
   # --- 8. НАСЫЩЕНИЕ: КОНТАКТ ------------------------------------------------
   # Контакт задаётся ЗНАЧЕНИЕМ отметки (`source_type="z_value"`): модель в
   # альтитудах (Z < 0), поэтому z_value отрицательный. Значение — ДАННЫЕ поля:
@@ -671,11 +728,19 @@ pipeline:
           mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
           blocked_wells: {obj_name: "Swat", obj_type: "BlockedWells"}
           result_grid_property: {obj_name: "SWAT", obj_type: "Grid3dProperty"}
+        parameters: {clear_values: true, keep_source_values: false}
         replace:
           'use_zone=True': 'use_zone=False'
           'zone=1,': 'zone=None,'
           'zone=4,': 'zone=None,'
           'current_facies=None,': 'current_facies=0,'
+      # Водонасыщенность — доля, поэтому ограничение [0, 1] до расчёта So.
+      - function: grid_property_calculator
+        parameters: {formula: "max(0,min(1,SWAT))"}
+        objects:
+          mesh: {obj_name: "main_grid", obj_type: "Grid3d"}
+          result_grid_property: {obj_name: "SWAT", obj_type: "Grid3dProperty"}
+          user_cut_for_filter: {obj_name: "", obj_type: "Grid3dProperty"}
       # --- 8.3 КУБ НЕФТЕНАСЫЩЕННОСТИ (SO) = 1 − SWAT ---------------------------
       # Производное свойство: SO = 1 − Sw (двухфазная модель вода+нефть). Форма
       # вызова — ДОСЛОВНО как у подтверждённого шага волюметрии/метрики (F-18):
@@ -891,11 +956,13 @@ variations:
     label: "базовая"
     parameters: {}
   - id: "S002"
-    label: "структура: сглаживание 100 м"
-    parameters: {horizon_smooth: {radius: 100}}
+    label: "структура: сглаживание 500 м"
+    # Ниже 500 м residual-IDW снова даёт «куполки» толщины и «глаза» на
+    # HCPV/PoreVolume/STOIIP; 500 м — подтверждённый минимум (12 → 0 «глаз»).
+    parameters: {horizon_smooth: {radius: 500}}
   - id: "S003"
-    label: "структура: сглаживание 400 м"
-    parameters: {horizon_smooth: {radius: 400}}
+    label: "структура: сглаживание 1000 м"
+    parameters: {horizon_smooth: {radius: 1000}}
   - id: "S004"
     label: "структура: IDW степень 3"
     parameters: {horizon_interpolate_by_marker_idw: {power_parameter: 3}}

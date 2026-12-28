@@ -84,7 +84,10 @@ orchestrator/
 │   ├─ geostat.py             геостатистика (кригинг/SGS по LAS)
 │   ├─ map_fields.py          числовые сетки карт (IRAP/CPS), билинейная выборка
 │   ├─ map_observations.py    скважинные наблюдения для проверки карт
-│   ├─ map_local.py           локальная зачистка патчей, без глобального сглаживания
+│   ├─ map_local.py           локальная зачистка патчей (аварийный режим; штатно выкл.)
+│   ├─ map_filter.py          картографический 3×3 медианный фильтр одиночных ячеек
+│   ├─ interpolation_policy.py  data-driven патч параметров интерполяции свойств
+│   ├─ qc/map_quality.py      проверка «бычьих глаз» и точечных выбросов
 │   ├─ templates/             сырые шаблоны функций тНава (26 шт.)
 │   └─ ontology_rules/        <function>.rdf (26), ontology.rdf, transitions.xlsx
 │
@@ -278,8 +281,8 @@ data/<поле>/Source/ ─────► core/datasets.py ───┘        
 | 24 | **Агенты-политики этапов** (`BaseAgent`) | ✅ `agents/base_agent.py` + `structure_policy`/`grid_policy`/`facies_policy`: детерминированные решения по ДАННЫМ — врез (покрытие отбивками), бокс сетки (extent карты), фации SIS (метод/классы/вариограмма); патч параметров через `_variant_gene`, решения в отчёте (`grid_policy`/`facies_policy`) |
 | 25 | **Фации (SIS), стадия 6** | ✅ включена (агент `AG_FACIES` + статическая проверка `facies.policy`, гейт `G-FACIES`); карта `FACIES` — стадия 10 и `checks.map_files` |
 | 25a | **Насыщение: кубы SWAT/SO и карты** | ✅ кривая ГИС `SW` (61/61 LAS) → `create_blocked_well_log` (этап 5) → `SWAT` интерполяцией + `SO = 1 − SWAT` калькулятором (этап 8) → карты `SO`/`SWAT` (этап 10); агент `AG_PVT_SCAL` решает по `saturation:`, гейт `G-SAT` проверяет `sat.*` + наличие/непустоту кубов |
-| 26 | Тесты | ✅ `tests/test_v5.py` — **32/32**; `tests/test_agents.py` — **180/180** (офлайн, без сети); `tests/test_saturation_maps.py` — **40/40**; `tests/test_map_local.py` — **17/17** |
-| 27 | **Локальная правка карт** | ✅ меняются только малые патчи вокруг локальных выбросов у скважин (~3% ячеек; объёмные ~7–9%), исходная детальность сохраняется; объёмные карты (HCPV/PoreVolume/NetVolume/STOIIP) — по позициям скважин; обрезка SO/SWAT/PORO/PERM; опциональная точная привязка (`maps.local.exact_wells`); исправлена отрисовка уровней и палитра SWAT; отчёт `maps_local.json`; модель не меняется |
+| 26 | Тесты | ✅ `tests/test_v5.py` — **32/32**; `tests/test_agents.py` — **180/180** (офлайн, без сети); `tests/test_saturation_maps.py` — **40/40**; `tests/test_map_local.py` — **17/17**; `tests/test_property_interpolation.py` — **17/17** |
+| 27 | **Локальная правка карт** | ⚠ диагностический/аварийный режим: штатно выключен (`maps.local.enabled: false`); артефакты устраняются параметрами интерполяции, сглаживанием горизонтов и проверкой `maps.bullseye` |
 
 ---
 
